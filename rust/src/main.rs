@@ -1,4 +1,6 @@
+mod mac;
 mod preferences;
+mod vm;
 
 use std::{
     collections::BTreeSet,
@@ -53,29 +55,52 @@ fn run() -> Result<(), Box<dyn Error>> {
     let config_path = Preferences::config_path(&home);
     let mut preferences = Preferences::load(&config_path, &home)?;
 
+    let mut args = env::args_os().skip(1);
+    if let Some(cmd) = args.next() {
+        let arg = args.next().map(PathBuf::from);
+        let iso = match args.next() {
+            Some(flag) if cmd == "start" && flag == "--iso" => Some(PathBuf::from(
+                args.next().ok_or("Falta la ruta después de --iso")?,
+            )),
+            Some(_) => return Err("Argumento inesperado".into()),
+            None => None,
+        };
+        if args.next().is_some() {
+            return Err("Demasiados argumentos".into());
+        }
+        return vm::dispatch(
+            cmd.to_str().ok_or("Comando inválido")?,
+            arg,
+            iso.as_deref(),
+            &home,
+            &config_path,
+            &mut preferences,
+        );
+    }
     loop {
-        let action = Select::new(
-            "¿Qué quieres hacer?",
+        let Some(cmd) = Select::new(
+            "Kemu",
             vec![
-                "Configurar desde una ISO",
-                "Usar un disco QCOW2",
+                "install",
+                "add",
+                "start",
+                "list",
+                "show",
+                "edit",
+                "delete",
                 "Ubicaciones",
+                "help",
                 "Salir",
             ],
         )
-        .prompt_skippable()?;
-        let kind = match action {
-            Some("Configurar desde una ISO") => ImageKind::Iso,
-            Some("Usar un disco QCOW2") => ImageKind::Qcow2,
-            Some("Ubicaciones") => {
-                configure_locations(&home, &config_path, &mut preferences)?;
-                continue;
-            }
-            _ => return Ok(()),
-        };
-        if let Some(image) = choose_image(kind, &home, &preferences)? {
-            run_form(kind, &image, &config_path, &mut preferences)?;
+        .prompt_skippable()?
+        else {
             return Ok(());
+        };
+        match cmd {
+            "Salir" => return Ok(()),
+            "Ubicaciones" => configure_locations(&home, &config_path, &mut preferences)?,
+            _ => vm::dispatch(cmd, None, None, &home, &config_path, &mut preferences)?,
         }
     }
 }
@@ -190,11 +215,10 @@ fn configure_locations(
             1 => {
                 if let Some(path) =
                     ask_directory("Carpeta de búsqueda para ISO y QCOW2:", None, home, true)?
+                    && !preferences.image_dirs.contains(&path)
                 {
-                    if !preferences.image_dirs.contains(&path) {
-                        preferences.image_dirs.push(path);
-                        preferences.save(config_path)?;
-                    }
+                    preferences.image_dirs.push(path);
+                    preferences.save(config_path)?;
                 }
             }
             2 => {
@@ -243,56 +267,6 @@ fn ask_directory(
         .map(|input| path::absolute(expand_path(&input, home)))
         .transpose()
         .map_err(Into::into)
-}
-
-fn run_form(
-    kind: ImageKind,
-    image: &Path,
-    config_path: &Path,
-    preferences: &mut Preferences,
-) -> Result<(), Box<dyn Error>> {
-    let ram = ask_size("RAM (GiB):", 2)?;
-    let disk = match kind {
-        ImageKind::Iso => Some(ask_size("Tamaño del disco (GiB):", 20)?),
-        ImageKind::Qcow2 => None,
-    };
-    let os = Select::new("Sistema operativo:", vec!["Linux", "Windows"]).prompt()?;
-
-    println!("\nResumen de la configuración");
-    match disk {
-        Some(size) => {
-            println!("  ISO:               {}", image.display());
-            println!("  Disco nuevo:       {size} GiB");
-            println!("  Carpeta destino:   {}", preferences.volume_dir.display());
-        }
-        None => println!("  Disco QCOW2:       {}", image.display()),
-    }
-    println!("  RAM:               {ram} GiB");
-    println!("  Sistema operativo: {os}\n");
-
-    let action = Select::new("¿Aceptar configuración?", vec!["Aceptar", "Cancelar"])
-        .with_help_message("Usa ↑/↓ y presiona Enter.")
-        .prompt_skippable()?;
-    if action != Some("Aceptar") {
-        println!("Formulario cancelado.");
-        return Ok(());
-    }
-
-    if !image.is_file() {
-        return Err(io::Error::other(format!(
-            "El archivo {} ya no está disponible.",
-            image.display()
-        ))
-        .into());
-    }
-    if disk.is_some() {
-        create_directory(&preferences.volume_dir)?;
-    }
-    preferences.remember(image, kind.extension());
-    preferences.save(config_path)?;
-    println!("Configuración aceptada.");
-
-    Ok(())
 }
 
 fn ask_size(message: &str, default: u32) -> Result<u32, InquireError> {

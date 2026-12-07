@@ -1,26 +1,41 @@
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
 };
 
-pub type Sessions = BTreeMap<PathBuf, Machine>;
-pub struct Machine {
+pub struct Qemu {
     child: Child,
     monitor: BufReader<ChildStdout>,
     log: File,
     _lock: File,
     pub paused: bool,
     pub booted_with_iso: bool,
+    pub assigned_ram: String,
+    pub assigned_vcpus: u32,
     pub metrics: crate::metrics::Metrics,
     events: std::collections::VecDeque<String>,
     output: tempfile::NamedTempFile,
 }
-impl Machine {
-    pub fn launch(cmd: &mut Command, lock: File, booted_with_iso: bool) -> io::Result<Self> {
+impl Drop for Qemu {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Qemu {
+    pub fn launch(
+        cmd: &mut Command,
+        lock: File,
+        booted_with_iso: bool,
+        assigned_ram: String,
+        assigned_vcpus: u32,
+    ) -> io::Result<Self> {
         let metrics = crate::metrics::Metrics::new(cmd)?;
         let output = tempfile::NamedTempFile::new()?;
         let log = output.reopen()?;
@@ -38,6 +53,8 @@ impl Machine {
             _lock: lock,
             paused: false,
             booted_with_iso,
+            assigned_ram,
+            assigned_vcpus,
             metrics,
             output,
             events: Default::default(),
@@ -53,7 +70,7 @@ impl Machine {
             let _ = machine.child.wait();
             machine.log.rewind()?;
             let mut details = Vec::new();
-            machine.log.take(8192).read_to_end(&mut details)?;
+            (&mut machine.log).take(8192).read_to_end(&mut details)?;
             let details = String::from_utf8_lossy(&details);
             return Err(io::Error::other(format!("{e}\n{}", details.trim())));
         }
@@ -133,13 +150,25 @@ impl Machine {
     }
 }
 
-pub fn lock_disk(path: &Path) -> io::Result<File> {
+pub fn disk_state_dir(path: &Path) -> io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Directorio inválido"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("Disco inválido"))?;
+    let mut state_name = name.to_os_string();
+    state_name.push(".session");
+    Ok(parent.join(".kemu-locks").join(state_name))
+}
+
+fn open_disk_lock(path: &Path) -> io::Result<File> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("Directorio inválido"))?
         .join(".kemu-locks");
     std::fs::create_dir_all(&dir)?;
-    let file = File::options()
+    File::options()
         .create(true)
         .truncate(false)
         .read(true)
@@ -149,10 +178,22 @@ pub fn lock_disk(path: &Path) -> io::Result<File> {
                 path.file_name()
                     .ok_or_else(|| io::Error::other("Disco inválido"))?,
             ),
-        )?;
+        )
+}
+
+pub fn lock_disk(path: &Path) -> io::Result<File> {
+    let file = open_disk_lock(path)?;
     file.try_lock()
         .map_err(|e| io::Error::other(format!("VM ocupada: {e}")))?;
     Ok(file)
+}
+
+pub fn disk_locked(path: &Path) -> io::Result<bool> {
+    match open_disk_lock(path)?.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 #[test]
@@ -160,7 +201,14 @@ pub fn lock_disk(path: &Path) -> io::Result<File> {
 fn controls_headless_qemu() {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args(["-accel", "tcg", "-display", "none", "-nodefaults"]);
-    let mut machine = Machine::launch(&mut cmd, tempfile::tempfile().unwrap(), false).unwrap();
+    let mut machine = Qemu::launch(
+        &mut cmd,
+        tempfile::tempfile().unwrap(),
+        false,
+        "128M".into(),
+        1,
+    )
+    .unwrap();
     let mut network_cmd = Command::new("qemu-system-x86_64");
     network_cmd.args([
         "-accel",
@@ -173,11 +221,17 @@ fn controls_headless_qemu() {
         "-device",
         "e1000,netdev=n",
     ]);
-    let mut other =
-        Machine::launch(&mut network_cmd, tempfile::tempfile().unwrap(), false).unwrap();
+    let mut other = Qemu::launch(
+        &mut network_cmd,
+        tempfile::tempfile().unwrap(),
+        false,
+        "128M".into(),
+        1,
+    )
+    .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
     other.sample();
-    assert_eq!(other.metrics.charts().len(), 5);
+    assert_eq!(other.metrics.charts(1, 128.).len(), 5);
     for action in ["pause", "pause", "reset", "shutdown", "quit"] {
         machine.control(action).unwrap();
     }

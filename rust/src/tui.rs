@@ -53,23 +53,32 @@ fn label(
     )
 }
 
-fn cpu_status(machine: Option<&runtime::Machine>) -> &'static str {
-    const EXPLANATION: &str = "CPU >100 %: QEMU suma el uso por núcleo.";
+fn installation_status(machine: Option<&session::Machine>) -> &'static str {
     match machine {
-        Some(m) if m.booted_with_iso && !m.paused && m.metrics.cpu_above_one_core() => {
-            "Modo instalación (ISO) · CPU >100 %: uso sumado por núcleo."
-        }
-        Some(m) if m.booted_with_iso && !m.paused => "Modo instalación (ISO)",
-        Some(m) if !m.paused && m.metrics.cpu_above_one_core() => EXPLANATION,
+        Some(m) if m.booted_with_iso() && !m.paused() => "Modo instalación (ISO)",
         _ => "",
     }
 }
 
+// Font Awesome glyphs from Nerd Fonts.
+const RUNNING_ICON: &str = "\u{f04b}";
+const PAUSED_ICON: &str = "\u{f04c}";
+const OFF_ICON: &str = "\u{f011}";
+
+fn machine_indicator(machine: Option<&session::Machine>) -> (&'static str, Color) {
+    match machine.map(|m| m.paused()) {
+        Some(false) => (RUNNING_ICON, Color::Green),
+        Some(true) => (PAUSED_ICON, Color::Yellow),
+        None => (OFF_ICON, Color::Grey),
+    }
+}
+
 fn draw(
+    guests: &[&guest::Guest],
     disks: &[PathBuf],
     selected: usize,
     status: &str,
-    sessions: &runtime::Sessions,
+    sessions: &session::Sessions,
 ) -> Result<()> {
     let (w, h) = terminal::size()?;
     let mut out = io::stdout().lock();
@@ -86,37 +95,59 @@ fn draw(
     } else {
         let split = (u32::from(w) * 2 / 5) as u16;
         let active = disks.get(selected).and_then(|path| sessions.get(path));
-        let paused = sessions.values().filter(|m| m.paused).count();
+        let paused = sessions.values().filter(|m| m.paused()).count();
         label(
             &mut out,
             0,
             0,
             w,
             &format!(
-                "KEMU  ◆  Inventario    {} VM   {} activas   {} pausadas",
+                "KEMU  ◆  Inventario   {} VM   {RUNNING_ICON} {}   {PAUSED_ICON} {}   {OFF_ICON} {}",
                 disks.len(),
                 sessions.len() - paused,
-                paused
+                paused,
+                disks
+                    .iter()
+                    .filter(|path| !sessions.contains_key(*path))
+                    .count()
             ),
             Color::Cyan,
         )?;
-        label(&mut out, 0, 1, w, cpu_status(active), Color::Yellow)?;
-        let height = h - 7;
-        panel(&mut out, 0, 2, split, height, " Máquinas ", Color::DarkCyan)?;
+        label(
+            &mut out,
+            0,
+            1,
+            w,
+            installation_status(active),
+            Color::Yellow,
+        )?;
+        let panel_top = if h == 10 { 2 } else { 3 };
+        let padding = u16::from(h >= 12);
+        let content_top = panel_top + 1 + padding;
+        let height = h - 5 - panel_top;
+        panel(
+            &mut out,
+            0,
+            panel_top,
+            split,
+            height,
+            "\u{f108} Máquinas",
+            Color::DarkCyan,
+        )?;
         panel(
             &mut out,
             split,
-            2,
+            panel_top,
             w - split,
             height,
             if active.is_some() {
-                " Recursos en vivo "
+                "\u{f080} Recursos en vivo"
             } else {
-                " Hardware "
+                "\u{f2db} Hardware"
             },
             Color::DarkBlue,
         )?;
-        let rows = usize::from(height - 2);
+        let rows = usize::from(height - 2 - padding);
         let first = (selected + 1).saturating_sub(rows);
         for (i, path) in disks.iter().enumerate().skip(first).take(rows) {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -125,69 +156,52 @@ fn draw(
             } else {
                 (" ", Color::White)
             };
+            let y = content_top + (i - first) as u16;
+            let (icon, state_color) = machine_indicator(sessions.get(path));
+            label(&mut out, 1, y, 1, mark, color)?;
+            label(&mut out, 3, y, 1, icon, state_color)?;
             label(
                 &mut out,
-                1,
-                (3 + i - first) as u16,
-                split - 2,
-                &format!(
-                    "{mark} {name}{}",
-                    sessions
-                        .get(path)
-                        .map(|m| if m.paused { " [pausada]" } else { " [activa]" })
-                        .unwrap_or(" [apagada]")
-                ),
+                5,
+                y,
+                split - 6,
+                &format!("{} {name}", guests[i].icon),
                 color,
             )?;
         }
-        if let Some(path) = disks.get(selected) {
-            let info = if let Some(m) = sessions.get(path) {
-                m.metrics.lines()
-            } else {
-                (|| -> Result<Vec<String>> {
-                    let cfg: serde_json::Value =
-                        serde_json::from_reader(fs::File::open(path.with_extension("json"))?)?;
-                    let guest = cfg["guest"]
-                        .as_str()
-                        .or_else(|| path.parent()?.file_name()?.to_str())
-                        .unwrap_or("—");
-                    let cpu = &cfg["cpu"];
-                    Ok(vec![
-                        guest.to_owned(),
-                        format!("RAM   {}", cfg["ram"].as_str().unwrap_or("2G")),
-                        format!(
-                            "vCPU  {}",
-                            cpu.as_str()
-                                .map(String::from)
-                                .unwrap_or_else(|| cpu.to_string())
-                        ),
-                        format!("Red   {}", cfg["tipo_conexion"].as_str().unwrap_or("NAT")),
-                        path.display().to_string(),
-                    ])
-                })()
-                .unwrap_or_else(|e| vec![format!("Configuración: {e}")])
-            };
-            for (i, line) in info.iter().take(rows).enumerate() {
-                let color = if active.is_some() {
-                    [Color::Cyan, Color::Green, Color::Yellow][(i / 2) % 3]
-                } else {
-                    Color::White
-                };
-                label(
-                    &mut out,
-                    split + 2,
-                    3 + i as u16,
-                    w - split - 3,
-                    line,
-                    color,
-                )?;
-            }
+        if let Some(machine) = active {
+            draw_metrics(
+                &mut out,
+                machine,
+                split + 2,
+                content_top,
+                w - split - 4,
+                rows,
+                3,
+            )?;
+        } else if let Some(path) = disks.get(selected) {
+            draw_hardware(
+                &mut out,
+                guests[selected],
+                path,
+                split + 2,
+                content_top,
+                w - split - 4,
+                rows,
+            )?;
         } else {
-            label(&mut out, 1, 3, split - 2, "Sin máquinas", Color::White)?;
+            label(
+                &mut out,
+                3,
+                content_top,
+                split - 4,
+                "Sin máquinas",
+                Color::White,
+            )?;
         }
-        let actions = match active.map(|m| m.paused) {
-            Some(true) => "[p Reanudar] [s Apagar] [R Reiniciar] [X Forzar apagado]",
-            Some(false) => "[p Pausar] [s Apagar] [R Reiniciar] [X Forzar apagado]",
+        let actions = match active.map(|m| m.paused()) {
+            Some(true) => "[p Reanudar] [s Apagar] [r Reiniciar] [x Forzar apagado]",
+            Some(false) => "[p Pausar] [s Apagar] [r Reiniciar] [x Forzar apagado]",
             None if !disks.is_empty() => "[g Encender] [b Con ISO] [e Editar] [d Eliminar]",
             None => "[i Instalar] [a Importar]",
         };
@@ -209,7 +223,7 @@ fn draw(
             0,
             h - 1,
             w,
-            "i instalar  a importar  u ubicaciones  r actualizar  q salir",
+            "i instalar  a importar  u ubicaciones  F5 actualizar  q salir",
             Color::Cyan,
         )?;
     }
@@ -293,81 +307,360 @@ fn launch_error_summary(error: &str) -> &'static str {
     }
 }
 
-fn draw_charts(
+// Braille cells provide a 2 × 4 plotting grid per terminal character.
+fn plot_line(samples: &[f64], width: usize, height: usize) -> Vec<String> {
+    let mut cells = vec![vec![0; width]; height];
+    let dots = [[1, 2, 4, 64], [8, 16, 32, 128]];
+    let columns = width * 2;
+    let samples = &samples[samples.len().saturating_sub(columns)..];
+    let plotted_columns = if samples.len() > 1 {
+        columns
+    } else {
+        samples.len()
+    };
+    let bottom = height * 4 - 1;
+    let mut previous = None;
+    for column in 0..plotted_columns {
+        let position =
+            column as f64 * (samples.len() - 1) as f64 / columns.saturating_sub(1).max(1) as f64;
+        let left = position.floor() as usize;
+        let right = (left + 1).min(samples.len() - 1);
+        let value = samples[left] + (samples[right] - samples[left]) * position.fract();
+        let row = bottom - (value * bottom as f64) as usize;
+        let last = previous.replace(row).unwrap_or(row);
+        for pixel in row.min(last)..=row.max(last) {
+            cells[pixel / 4][column / 2] |= dots[column % 2][pixel % 4];
+        }
+    }
+    cells
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|bits| {
+                    if bits == 0 {
+                        ' '
+                    } else {
+                        char::from_u32(0x2800 + bits).unwrap()
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn plot_line_draws_flat_samples_without_filling_the_area() {
+    assert_eq!(plot_line(&[0.; 4], 2, 2), ["  ", "⣀⣀"]);
+    assert_eq!(plot_line(&[1.; 4], 2, 2), ["⠉⠉", "  "]);
+    assert_eq!(plot_line(&[0.99; 4], 2, 2), ["⠒⠒", "  "]);
+    assert_eq!(plot_line(&[0., 1.], 2, 2), [" ⣸", "⣰⠃"]);
+    assert_eq!(plot_line(&[0.], 4, 2), ["    ", "⡀   "]);
+    assert_eq!(plot_line(&[0.; 2], 4, 2), ["    ", "⣀⣀⣀⣀"]);
+}
+
+fn draw_plot(
     out: &mut impl Write,
-    metrics: &crate::metrics::Metrics,
-    w: u16,
-    h: u16,
-) -> Result<()> {
-    let charts = metrics.charts();
-    if charts.is_empty() {
-        panel(out, 0, 2, w, 3, "Recursos en vivo", Color::DarkBlue)?;
-        label(
-            out,
-            2,
-            3,
-            w.saturating_sub(4),
-            "Midiendo recursos…",
-            Color::Cyan,
-        )?;
+    chart: &metrics::Chart,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: usize,
+) -> io::Result<()> {
+    let plot_width = width.saturating_sub(1);
+    if plot_width == 0 || height == 0 {
         return Ok(());
     }
-    let colors = [
-        Color::Cyan,
-        Color::Green,
-        Color::Yellow,
-        Color::Blue,
-        Color::Magenta,
-    ];
-    if w >= 44 && h >= 20 {
-        let columns = if w >= 90 { 3 } else { 2 };
-        let width = w / columns;
-        for (i, c) in charts.iter().enumerate() {
-            let x = i as u16 % columns * width;
-            let y = 2 + i as u16 / columns * 4;
-            panel(out, x, y, width, 4, c.title, colors[i])?;
-            label(out, x + 2, y + 1, width - 4, &c.value, Color::White)?;
-            let skip = c.graph.chars().count().saturating_sub((width - 4) as usize);
-            label(
-                out,
-                x + 2,
-                y + 2,
-                width - 4,
-                &c.graph.chars().skip(skip).collect::<String>(),
-                colors[i],
-            )?;
-        }
-    } else {
-        panel(
+    for (row, line) in plot_line(&chart.samples, usize::from(plot_width), height)
+        .iter()
+        .enumerate()
+    {
+        let y = y + row as u16;
+        // Match the dot rows used by the plot so the two ticks mark its true bounds.
+        let axis = match (row == 0, row + 1 == height) {
+            (true, true) => "⣏",
+            (true, false) => "⡏",
+            (false, true) => "⣇",
+            (false, false) => "⡇",
+        };
+        label(out, x, y, 1, axis, Color::White)?;
+        label(out, x + 1, y, plot_width, line, Color::Cyan)?;
+    }
+    Ok(())
+}
+
+fn draw_metric_card(
+    out: &mut impl Write,
+    chart: &metrics::Chart,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    value_width: u16,
+) -> io::Result<()> {
+    let title = format!("{} {}", chart.icon, chart.title);
+    if height == 1 {
+        label(out, x, y, width - value_width - 2, &title, Color::Grey)?;
+        return label(
             out,
-            0,
-            2,
-            w,
-            h.saturating_sub(8),
-            "Recursos en vivo",
-            Color::DarkBlue,
+            x + width - value_width - 1,
+            y,
+            value_width + 1,
+            &format!(
+                "{:>size$}",
+                chart.value,
+                size = usize::from(value_width + 1)
+            ),
+            Color::White,
+        );
+    }
+
+    let compact = height < 5;
+    let header_width = if compact {
+        width.saturating_sub(chart.value.len() as u16 + 6)
+    } else {
+        width - 5
+    };
+    let title: String = title.chars().take(usize::from(header_width)).collect();
+    panel(out, x, y, width, height, &title, Color::DarkCyan)?;
+    if compact {
+        let current = format!(" {} ", chart.value);
+        let current_width = (current.len() as u16).min(width - 2);
+        label(
+            out,
+            x + width - current_width - 1,
+            y,
+            current_width,
+            &current,
+            Color::White,
         )?;
-        for (i, c) in charts
-            .iter()
-            .take(h.saturating_sub(10) as usize)
-            .enumerate()
-        {
+    }
+
+    let plot_height = height - 2;
+    let value_x = x + width - value_width - 2;
+    draw_plot(
+        out,
+        chart,
+        x + 2,
+        y + 1,
+        width - value_width - 5,
+        usize::from(plot_height),
+    )?;
+    let scale = if plot_height == 1 {
+        format!("0–{}", chart.scale)
+    } else {
+        chart.scale.clone()
+    };
+    let size = usize::from(value_width);
+    label(
+        out,
+        value_x,
+        y + 1,
+        value_width,
+        &format!("{scale:>size$}"),
+        Color::Grey,
+    )?;
+    if !compact {
+        label(
+            out,
+            value_x,
+            y + 2,
+            value_width,
+            &format!("{:>size$}", chart.value),
+            Color::White,
+        )?;
+    }
+    if plot_height > 1 {
+        label(
+            out,
+            value_x,
+            y + plot_height,
+            value_width,
+            &format!("{:>size$}", "0"),
+            Color::Grey,
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_metrics(
+    out: &mut impl Write,
+    machine: &session::Machine,
+    x: u16,
+    y: u16,
+    width: u16,
+    rows: usize,
+    limit: usize,
+) -> io::Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let charts = machine.charts();
+    let charts = &charts[..charts.len().min(limit)];
+    if charts.is_empty() {
+        return label(out, x, y, width, "Midiendo recursos…", Color::DarkGrey);
+    }
+    let columns = if limit > 3 && width >= 64 { 2 } else { 1 };
+    // CPU and RAM share a row. Leave the second slot beside Red free for the disk pair below.
+    let disk_gap = usize::from(columns == 2 && charts.len() > 3);
+    let chart_rows = (charts.len() + disk_gap).div_ceil(columns);
+    let (height, gap) = if rows + 1 >= chart_rows * 6 {
+        (5, 1)
+    } else if rows >= chart_rows * 5 {
+        (5, 0)
+    } else if rows >= chart_rows * 4 {
+        (4, 0)
+    } else if rows >= chart_rows * 3 {
+        (3, 0)
+    } else {
+        (1, 0)
+    };
+    let occupied = (height + gap) * chart_rows - gap;
+    let y = y + u16::from(rows > occupied);
+    let column_gap = 4;
+    let width = (width - (columns as u16 - 1) * column_gap) / columns as u16;
+    let value_width = charts
+        .iter()
+        .map(|chart| {
+            chart
+                .value
+                .len()
+                .max(chart.scale.len() + if height == 3 { 2 } else { 0 }) as u16
+        })
+        .max()
+        .unwrap()
+        .min(width - 7);
+    for (i, chart) in charts.iter().enumerate() {
+        let slot = if i >= 3 { i + disk_gap } else { i };
+        let row = slot / columns * (height + gap);
+        if row + height > rows {
+            break;
+        }
+        let x = x + (slot % columns) as u16 * (width + column_gap);
+        draw_metric_card(
+            out,
+            chart,
+            x,
+            y + row as u16,
+            width,
+            height as u16,
+            value_width,
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_charts(out: &mut impl Write, machine: &session::Machine, w: u16, h: u16) -> io::Result<()> {
+    panel(
+        out,
+        0,
+        2,
+        w,
+        h - 8,
+        "\u{f080} Recursos en vivo",
+        Color::DarkBlue,
+    )?;
+    draw_metrics(out, machine, 2, 3, w - 4, usize::from(h - 10), 5)?;
+    Ok(())
+}
+
+fn draw_hardware(
+    out: &mut impl Write,
+    guest: &guest::Guest,
+    path: &Path,
+    x: u16,
+    y: u16,
+    width: u16,
+    rows: usize,
+) -> io::Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let cfg = fs::File::open(path.with_extension("json"))
+        .map_err(|error| error.to_string())
+        .and_then(|file| {
+            serde_json::from_reader::<_, serde_json::Value>(file).map_err(|error| error.to_string())
+        });
+    let cfg = match cfg {
+        Ok(cfg) if cfg.is_object() => cfg,
+        Ok(_) => return label(out, x, y, width, "Configuración inválida", Color::Yellow),
+        Err(error) => {
+            return label(
+                out,
+                x,
+                y,
+                width,
+                &format!("Configuración: {error}"),
+                Color::Yellow,
+            );
+        }
+    };
+    let ram = cfg["ram"].as_str().unwrap_or("2G");
+    let ram = vm::ram_display(&vm::normalize_ram(ram).unwrap_or_else(|| ram.to_owned()));
+    let cpu = match &cfg["cpu"] {
+        serde_json::Value::Null => "2".into(),
+        serde_json::Value::String(value) => value.to_owned(),
+        value => value.to_string(),
+    };
+    let network = cfg["tipo_conexion"].as_str().unwrap_or("NAT");
+    let separator = usize::from(rows >= 8);
+    let fields = [
+        (0, guest.icon, "Sistema", guest.name),
+        (1 + separator, "\u{efc5}", "RAM", ram.as_str()),
+        (2 + separator, "\u{f2db}", "vCPU", cpu.as_str()),
+        (3 + separator, "\u{f0e8}", "Red", network),
+    ];
+    let value_offset = 11;
+    for (row, icon, field, value) in fields.into_iter().take_while(|field| field.0 < rows) {
+        label(
+            out,
+            x,
+            y + row as u16,
+            value_offset - 1,
+            &format!("{icon} {field}"),
+            Color::Grey,
+        )?;
+        label(
+            out,
+            x + value_offset,
+            y + row as u16,
+            width - value_offset,
+            value,
+            Color::White,
+        )?;
+    }
+
+    let disk_row = 4 + separator * 2;
+    if disk_row < rows {
+        let y = y + disk_row as u16;
+        label(out, x, y, width, "\u{f0a0} Disco", Color::Grey)?;
+        if disk_row + 1 == rows {
+            let file_name = path.file_name().unwrap_or_default().to_string_lossy();
             label(
                 out,
-                2,
-                3 + i as u16,
-                w.saturating_sub(4),
-                &format!("{}  {}  {}", c.title, c.value, c.graph),
-                colors[i],
+                x + value_offset,
+                y,
+                width - value_offset,
+                &file_name,
+                Color::White,
             )?;
+        } else {
+            let remaining = rows - disk_row - 1;
+            for (i, line) in wrap_log(&path.to_string_lossy(), width - 2)
+                .iter()
+                .take(remaining)
+                .enumerate()
+            {
+                label(out, x + 2, y + 1 + i as u16, width - 2, line, Color::White)?;
+            }
         }
     }
     Ok(())
 }
 
 fn details(
+    guest: &guest::Guest,
     path: &Path,
-    machine: Option<&runtime::Machine>,
+    machine: Option<&session::Machine>,
     button: usize,
     log_offset: Option<usize>,
     history: &[String],
@@ -390,32 +683,44 @@ fn details(
         return Ok(());
     }
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let (icon, state_color) = machine_indicator(machine);
+    label(&mut out, 0, 0, 1, icon, state_color)?;
     label(
         &mut out,
+        2,
         0,
-        0,
-        w,
+        w - 2,
         &format!(
-            "KEMU  ◆  {name}  /  {}",
+            "KEMU  ◆  {} {name} · {}  /  {}",
+            guest.icon,
+            guest.name,
             if logs { "Logs" } else { "Detalles" }
         ),
         Color::Cyan,
     )?;
-    label(&mut out, 0, 1, w, cpu_status(machine), Color::Yellow)?;
+    label(
+        &mut out,
+        0,
+        1,
+        w,
+        installation_status(machine),
+        Color::Yellow,
+    )?;
     let body_height = if logs { h - 4 } else { h - 8 };
     let rows = usize::from(body_height - 2);
     if logs || machine.is_none() {
+        let title = if logs {
+            "Logs de QEMU"
+        } else {
+            "Máquina virtual"
+        };
         panel(
             &mut out,
             0,
             2,
             w,
             body_height,
-            if logs {
-                "Logs de QEMU"
-            } else {
-                "Máquina virtual"
-            },
+            &format!("{} {title}", guest.icon),
             if logs {
                 Color::DarkBlue
             } else {
@@ -423,7 +728,7 @@ fn details(
             },
         )?;
     }
-    let lines = if logs {
+    if logs {
         let mut v = machine.map(|m| m.logs()).unwrap_or_default();
         v.extend_from_slice(history);
         if v.is_empty() {
@@ -433,27 +738,28 @@ fn details(
         let offset = log_offset
             .unwrap_or_default()
             .min(wrapped.len().saturating_sub(rows));
-        wrapped
-            .into_iter()
-            .rev()
-            .skip(offset)
-            .take(rows)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
+        let end = wrapped.len() - offset;
+        let start = end.saturating_sub(rows);
+        for (i, line) in wrapped[start..end].iter().enumerate() {
+            label(&mut out, 2, 3 + i as u16, w - 4, line, Color::White)?;
+        }
     } else if let Some(m) = machine {
-        draw_charts(&mut out, &m.metrics, w, h)?;
-        Vec::new()
+        draw_charts(&mut out, m, w, h)?;
     } else {
-        vec!["Apagada".into(), path.display().to_string()]
-    };
-    for (i, line) in lines.iter().take(rows).enumerate() {
-        label(&mut out, 2, 3 + i as u16, w - 4, line, Color::White)?;
+        let padding = usize::from(rows >= 9);
+        draw_hardware(
+            &mut out,
+            guest,
+            path,
+            2,
+            3 + padding as u16,
+            w - 4,
+            rows - padding,
+        )?;
     }
     if !logs {
         panel(&mut out, 0, h - 6, w, 4, "Acciones", Color::DarkCyan)?;
-        for (i, (title, _)) in buttons(machine.map(|m| m.paused)).iter().enumerate() {
+        for (i, (title, _)) in buttons(machine.map(|m| m.paused())).iter().enumerate() {
             let col = (w - 4) / 4;
             label(
                 &mut out,
@@ -490,7 +796,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     if !io::stdout().is_terminal() {
         return Err("Abre una terminal interactiva o ejecuta kemu help.".into());
     }
-    let mut sessions = runtime::Sessions::new();
+    let mut sessions = session::Sessions::new();
     let mut detail = None::<PathBuf>;
     let mut logs = false;
     let mut log_offset: usize = 0;
@@ -500,23 +806,47 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     let mut status = String::new();
     loop {
         let disks = vm::inventory(home, p)?;
+        let guests: Vec<_> = disks
+            .iter()
+            .map(|path| {
+                let cfg = fs::File::open(path.with_extension("json"))
+                    .ok()
+                    .and_then(|file| serde_json::from_reader(file).ok())
+                    .unwrap_or_default();
+                guest::configured(&cfg, path)
+            })
+            .collect();
         selected = selected.min(disks.len().saturating_sub(1));
         let screen = Screen::enter()?;
         let action = loop {
             sessions.retain(|path, m| {
                 if m.finished() {
                     archive.insert(path.clone(), m.logs());
+                    if disks.get(selected) == Some(path) {
+                        status = "Máquina apagada.".into();
+                    }
+                    if detail.as_ref() == Some(path) {
+                        // Active button indices refer to different actions after shutdown.
+                        button = buttons(None).len() - 1;
+                    }
                     false
                 } else {
-                    m.sample();
                     true
                 }
             });
+            for path in &disks {
+                if !sessions.contains_key(path)
+                    && let Some(machine) = session::Machine::connect(path)
+                {
+                    sessions.insert(path.clone(), machine);
+                }
+            }
             if let Some(path) = detail.as_ref() {
                 if let Some(i) = disks.iter().position(|p| p == path) {
                     selected = i;
-                    button = button.min(buttons(sessions.get(path).map(|m| m.paused)).len() - 1);
+                    button = button.min(buttons(sessions.get(path).map(|m| m.paused())).len() - 1);
                     details(
+                        guests[i],
                         path,
                         sessions.get(path),
                         button,
@@ -529,9 +859,9 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     continue;
                 }
             } else {
-                draw(&disks, selected, &status, &sessions)?;
+                draw(&guests, &disks, selected, &status, &sessions)?;
             }
-            if !sessions.is_empty() && !event::poll(std::time::Duration::from_secs(1))? {
+            if !event::poll(std::time::Duration::from_secs(1))? {
                 continue;
             }
             let Event::Key(key) = event::read()? else {
@@ -540,9 +870,18 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             if key.kind == KeyEventKind::Release {
                 continue;
             }
+            if key.code == KeyCode::Enter
+                && (key.kind == KeyEventKind::Repeat
+                    || disks
+                        .get(selected)
+                        .and_then(|path| sessions.get_mut(path))
+                        .is_some_and(session::Machine::finished))
+            {
+                continue;
+            }
             let machine = disks.get(selected).and_then(|path| sessions.get(path));
             if detail.is_some() {
-                let actions = buttons(machine.map(|m| m.paused));
+                let actions = buttons(machine.map(|m| m.paused()));
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => {
                         if logs {
@@ -570,6 +909,8 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         continue;
                     }
                     _ if logs => continue,
+                    KeyCode::Char('x') if machine.is_some() => break "quit",
+                    KeyCode::Char('r') if machine.is_some() => break "reset",
                     KeyCode::Tab | KeyCode::Right => {
                         button = (button + 1) % actions.len();
                         continue;
@@ -602,11 +943,11 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 KeyCode::Down | KeyCode::Char('j') => {
                     selected = (selected + 1).min(disks.len().saturating_sub(1))
                 }
-                KeyCode::Char('X') if machine.is_some() => break "quit",
+                KeyCode::Char('x') if machine.is_some() => break "quit",
                 KeyCode::Char('s') if machine.is_some() => break "shutdown",
-                KeyCode::Char('R') if machine.is_some() => break "reset",
+                KeyCode::Char('r') if machine.is_some() => break "reset",
                 KeyCode::Char('p') if machine.is_some() => break "pause",
-                KeyCode::Char('r') => break "refresh",
+                KeyCode::F(5) => break "refresh",
                 KeyCode::Char('i') => break "install",
                 KeyCode::Char('a') => break "add",
                 KeyCode::Char('u') => break "locations",
@@ -665,30 +1006,41 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     _ => disks.get(selected).map(PathBuf::as_path),
                 };
                 if let Some(path) = context {
-                    label(
-                        &mut out,
-                        2,
-                        3,
-                        w.saturating_sub(4),
-                        &path.display().to_string(),
-                        Color::White,
-                    )?;
+                    let display = if matches!(action, "quit" | "reset" | "delete")
+                        && let Some(name) = path.file_stem()
+                    {
+                        name.to_string_lossy()
+                    } else {
+                        path.to_string_lossy()
+                    };
+                    let guest = match action {
+                        "locations" => None,
+                        "install" | "add" => Some(guest::detect(path)),
+                        _ => guests.get(selected).copied(),
+                    };
+                    let display = if let Some(guest) = guest {
+                        format!("{} {display}", guest.icon)
+                    } else {
+                        display.into_owned()
+                    };
+                    label(&mut out, 2, 3, w.saturating_sub(4), &display, Color::White)?;
                 }
                 execute!(out, MoveTo(0, 6), ResetColor)?;
             }
             if matches!(action, "shutdown" | "reset" | "pause" | "quit") {
                 let machine = sessions
                     .get_mut(&disks[selected])
-                    .ok_or("Inicia esta VM desde esta sesión para controlarla.")?;
-                if action=="reset" && !inquire::Confirm::new("¿Reiniciar el hardware virtual ahora? Se pueden perder cambios sin guardar.").with_default(false).prompt()?{return Ok(())}
-                if action == "quit"
-                    && !inquire::Confirm::new(
-                        "¿Forzar el apagado? Se perderán los cambios sin guardar.",
-                    )
-                    .with_default(false)
-                    .prompt()?
-                {
-                    return Ok(());
+                    .ok_or("La VM ya se cerró.")?;
+                let confirmation = match action {
+                    "quit" => Some(("¿Forzar el apagado de esta VM?", "Forzar apagado")),
+                    "reset" => Some(("¿Reiniciar esta VM?", "Reiniciar VM")),
+                    _ => None,
+                };
+                if let Some((question, option)) = confirmation {
+                    println!("Se pueden perder los cambios sin guardar en la VM.");
+                    if !confirm_action(question, option)? {
+                        return Ok(());
+                    }
                 }
                 machine.control(action)?;
                 return Ok(());
@@ -1141,7 +1493,11 @@ pub(super) fn creation_form(
         "Interfaz puente",
         "Disco (GiB)",
     ];
-    let mut values = ["", "Linux", "2G", "2", "NAT", "br0", "20"].map(String::from);
+    let mut values = ["", "Linux", "2", "2", "NAT", "br0", "20"].map(String::from);
+    let mut ram_unit = 'G';
+    let options: Vec<_> = guest::OPTIONS.iter().map(|g| g.name).collect();
+    let initial = image.map(guest::detect).unwrap_or(&guest::OPTIONS[0]);
+    values[1] = initial.name.into();
     let mut focus = 0usize;
     let mut replace = true;
     let mut error = "";
@@ -1154,6 +1510,10 @@ pub(super) fn creation_form(
         let mut out = io::stdout().lock();
         queue!(out, Hide, Clear(ClearType::All))?;
         if w >= 38 && h >= 18 {
+            let guest = guest::OPTIONS
+                .iter()
+                .find(|guest| guest.name == values[1])
+                .unwrap();
             label(
                 &mut out,
                 0,
@@ -1166,9 +1526,17 @@ pub(super) fn creation_form(
                 },
                 Color::Cyan,
             )?;
-            panel(&mut out, 0, 2, w, 4, "Almacenamiento", Color::DarkCyan)?;
+            panel(
+                &mut out,
+                0,
+                2,
+                w,
+                4,
+                "\u{f0a0} Almacenamiento",
+                Color::DarkCyan,
+            )?;
             let source = image
-                .map(|p| p.display().to_string())
+                .map(|p| format!("{} {}", initial.icon, p.display()))
                 .unwrap_or_else(|| "Sin ISO".into());
             label(&mut out, 2, 3, w - 4, &source, Color::White)?;
             let target = directory.join(format!(
@@ -1184,7 +1552,7 @@ pub(super) fn creation_form(
                 2,
                 4,
                 w - 4,
-                &target.display().to_string(),
+                &format!("{} {}", guest.icon, target.display()),
                 Color::DarkGrey,
             )?;
             panel(
@@ -1193,25 +1561,33 @@ pub(super) fn creation_form(
                 6,
                 w,
                 fields.len() as u16 + 2,
-                "Configuración",
+                "\u{f013} Configuración",
                 Color::DarkBlue,
             )?;
+            let label_width = 16 + usize::from((w - 38).min(3));
             for (row, &i) in fields.iter().enumerate() {
                 let active = focus == row;
                 let prefix = if active { "›" } else { " " };
                 let suffix = if i == 1 || i == 4 {
                     "  ‹ ›"
-                } else if active {
+                } else if active && i != 2 {
                     "▏"
                 } else {
                     ""
+                };
+                let display = if i == 1 {
+                    format!("{} {}", guest.icon, guest.name)
+                } else if i == 2 {
+                    format!("{} ‹{ram_unit}B›", values[i])
+                } else {
+                    values[i].clone()
                 };
                 label(
                     &mut out,
                     2,
                     7 + row as u16,
                     w - 4,
-                    &format!("{prefix} {:16} {}{suffix}", names[i], values[i]),
+                    &format!("{prefix} {:label_width$} {display}{suffix}", names[i]),
                     if active { Color::Yellow } else { Color::White },
                 )?;
             }
@@ -1267,14 +1643,14 @@ pub(super) fn creation_form(
             continue;
         }
         let choices: &[&str] = match field {
-            Some(1) => &["Linux", "Windows"],
+            Some(1) => &options,
             Some(4) => &["NAT", "Ninguna", "Bridge"],
             _ => &[],
         };
         match key.code {
             KeyCode::Enter if field.is_none() => {
                 let size = values[6].parse::<u32>().ok().filter(|v| *v > 0);
-                let ram = vm::normalize_ram(&values[2]);
+                let ram = vm::normalize_ram(&format!("{}{ram_unit}", values[2]));
                 let invalid = if values[0].is_empty()
                     || !values[0]
                         .chars()
@@ -1287,7 +1663,7 @@ pub(super) fn creation_form(
                 {
                     Some((0, "Ya existe una VM con ese nombre."))
                 } else if ram.is_none() {
-                    Some((2, "RAM inválida. Por ejemplo: 2G o 512M."))
+                    Some((2, "Ingresa una cantidad de RAM válida."))
                 } else if values[3].parse::<u32>().unwrap_or(0) == 0 {
                     Some((3, "Ingresa una cantidad positiva de vCPU."))
                 } else if values[4] == "Bridge" && values[5].trim().is_empty() {
@@ -1303,7 +1679,13 @@ pub(super) fn creation_form(
                     replace = true;
                     continue;
                 }
-                let mut config = serde_json::json!({"guest":values[1],"ram":ram,"cpu":values[3],"tipo_conexion":values[4]});
+                let mut config =
+                    serde_json::json!({"ram":ram,"cpu":values[3],"tipo_conexion":values[4]});
+                guest::OPTIONS
+                    .iter()
+                    .find(|g| g.name == values[1])
+                    .unwrap()
+                    .save(&mut config);
                 if values[4] == "Bridge" {
                     config["nombre_bridge"] = values[5].trim().into();
                 }
@@ -1320,6 +1702,9 @@ pub(super) fn creation_form(
             KeyCode::Up | KeyCode::BackTab => {
                 focus = (focus + fields.len()) % (fields.len() + 1);
                 replace = true;
+            }
+            KeyCode::Left | KeyCode::Right if field == Some(2) => {
+                ram_unit = if ram_unit == 'G' { 'M' } else { 'G' };
             }
             KeyCode::Left | KeyCode::Right if !choices.is_empty() => {
                 let i = field.unwrap();
@@ -1339,6 +1724,9 @@ pub(super) fn creation_form(
             }
             KeyCode::Char(c) if choices.is_empty() && !c.is_control() => {
                 if let Some(i) = field {
+                    if i == 2 && (!c.is_ascii_digit() || (!replace && values[i].len() == 10)) {
+                        continue;
+                    }
                     if replace {
                         values[i].clear();
                         replace = false;

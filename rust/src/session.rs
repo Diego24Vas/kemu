@@ -1,0 +1,305 @@
+use crate::{metrics::Chart, runtime, vm};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub type Sessions = BTreeMap<PathBuf, Machine>;
+
+#[derive(Serialize, Deserialize)]
+struct Launch {
+    program: OsString,
+    args: Vec<OsString>,
+    booted_with_iso: bool,
+    ram: String,
+    vcpus: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    id: OsString,
+    paused: bool,
+    booted_with_iso: bool,
+    charts: Vec<Chart>,
+    logs: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Control {
+    id: OsString,
+    action: String,
+}
+
+pub struct Machine {
+    disk: PathBuf,
+    directory: PathBuf,
+    snapshot: Snapshot,
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+    Ok(serde_json::from_reader(File::open(path)?)?)
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer(temporary.as_file_mut(), value)?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+impl Machine {
+    pub fn launch(
+        cmd: &Command,
+        disk: &Path,
+        lock: File,
+        booted_with_iso: bool,
+        ram: String,
+        vcpus: u32,
+    ) -> io::Result<Self> {
+        let directory = runtime::disk_state_dir(disk)?;
+        private_dir(&directory)?;
+        let start = tempfile::Builder::new()
+            .prefix("start-")
+            .tempdir_in(&directory)?;
+        let id = start.path().file_name().unwrap().to_os_string();
+        write_json(
+            &start.path().join("launch.json"),
+            &Launch {
+                program: cmd.get_program().to_os_string(),
+                args: cmd.get_args().map(OsString::from).collect(),
+                booted_with_iso,
+                ram,
+                vcpus,
+            },
+        )?;
+
+        let mut worker = Command::new(std::env::current_exe()?);
+        worker
+            .arg("--session-worker")
+            .arg(disk)
+            .arg(start.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // setsid is async-signal-safe and removes the controlling terminal.
+            unsafe {
+                worker.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            worker.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+
+        // The worker owns the disk lock for the whole lifetime of QEMU.
+        drop(lock);
+        let mut child = worker.spawn()?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match read_json::<Result<(), String>>(&start.path().join("ready.json")) {
+                Ok(Ok(())) => {
+                    return Self::connect(disk)
+                        .filter(|machine| machine.snapshot.id == id)
+                        .ok_or_else(|| io::Error::other("QEMU se cerró al iniciar"));
+                }
+                Ok(Err(error)) => return Err(io::Error::other(error)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                // The worker may still be completing the launch.
+                let _ = start.keep();
+                return Err(io::Error::other(
+                    "QEMU aún no responde. Actualiza el inventario para comprobar su estado.",
+                ));
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    pub fn connect(disk: &Path) -> Option<Self> {
+        let directory = runtime::disk_state_dir(disk).ok()?;
+        let snapshot = read_json(&directory.join("state.json")).ok()?;
+        runtime::disk_locked(disk).ok()?.then(|| Self {
+            disk: disk.to_owned(),
+            directory,
+            snapshot,
+        })
+    }
+
+    pub fn paused(&self) -> bool {
+        self.snapshot.paused
+    }
+    pub fn booted_with_iso(&self) -> bool {
+        self.snapshot.booted_with_iso
+    }
+    pub fn charts(&self) -> &[Chart] {
+        &self.snapshot.charts
+    }
+    pub fn logs(&self) -> Vec<String> {
+        self.snapshot.logs.clone()
+    }
+
+    pub fn finished(&mut self) -> bool {
+        if let Some(current) =
+            Self::connect(&self.disk).filter(|m| m.snapshot.id == self.snapshot.id)
+        {
+            self.snapshot = current.snapshot;
+            false
+        } else {
+            true
+        }
+    }
+
+    pub fn control(&mut self, action: &str) -> io::Result<()> {
+        let request = tempfile::Builder::new()
+            .prefix("control-")
+            .tempdir_in(&self.directory)?;
+        write_json(
+            &request.path().join("request.json"),
+            &Control {
+                id: self.snapshot.id.clone(),
+                action: action.to_owned(),
+            },
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match read_json::<Result<(), String>>(&request.path().join("response.json")) {
+                Ok(result) => return result.map_err(io::Error::other),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("La VM no respondió al control solicitado"));
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+pub fn worker(disk: &Path, start: &Path) -> io::Result<()> {
+    let result = supervise(disk, start);
+    if let Err(error) = &result {
+        let _ = write_json(&start.join("ready.json"), &Err::<(), _>(error.to_string()));
+    }
+    result
+}
+
+fn supervise(disk: &Path, start: &Path) -> io::Result<()> {
+    let lock = runtime::lock_disk(disk)?;
+    let directory = runtime::disk_state_dir(disk)?;
+    let state = directory.join("state.json");
+    match fs::remove_file(&state) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let launch: Launch = read_json(&start.join("launch.json"))?;
+    let mut cmd = Command::new(launch.program);
+    cmd.args(launch.args);
+    let mut qemu = runtime::Qemu::launch(
+        &mut cmd,
+        lock,
+        launch.booted_with_iso,
+        launch.ram,
+        launch.vcpus,
+    )?;
+    let id = start.file_name().unwrap().to_os_string();
+    let publish = |qemu: &runtime::Qemu| {
+        write_json(
+            &state,
+            &Snapshot {
+                id: id.clone(),
+                paused: qemu.paused,
+                booted_with_iso: qemu.booted_with_iso,
+                charts: qemu
+                    .metrics
+                    .charts(qemu.assigned_vcpus, vm::ram_mib(&qemu.assigned_ram)),
+                logs: qemu.logs(),
+            },
+        )
+    };
+    let result = (|| {
+        publish(&qemu)?;
+        // The UI may have closed before QEMU finished starting.
+        let _ = write_json(&start.join("ready.json"), &Ok::<_, String>(()));
+        let mut last_sample = Instant::now();
+        while !qemu.finished() {
+            let changed = handle_controls(&directory, &id, &mut qemu);
+            if changed || last_sample.elapsed() >= Duration::from_secs(1) {
+                if last_sample.elapsed() >= Duration::from_secs(1) {
+                    qemu.sample();
+                    last_sample = Instant::now();
+                }
+                // Keep QEMU running if a snapshot cannot be saved temporarily.
+                let _ = publish(&qemu);
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&state);
+    result
+}
+
+fn handle_controls(directory: &Path, id: &OsString, qemu: &mut runtime::Qemu) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    let mut changed = false;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("control-") {
+            continue;
+        }
+        let request = entry.path().join("request.json");
+        let Ok(control) = read_json::<Control>(&request) else {
+            continue;
+        };
+        if fs::remove_file(request).is_err() {
+            continue;
+        }
+        let result = if &control.id == id {
+            changed = true;
+            qemu.control(&control.action).map_err(|e| e.to_string())
+        } else {
+            Err("La sesión de la VM ha cambiado".into())
+        };
+        let _ = write_json(&entry.path().join("response.json"), &result);
+    }
+    changed
+}

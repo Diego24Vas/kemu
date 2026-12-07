@@ -26,9 +26,13 @@ actual, escribe el texto y pulsa Enter para aplicar el filtro.
 
 Al iniciar una VM desde la TUI, el inventario vuelve a estar disponible. En la VM
 seleccionada, p alterna pausa y reanudación, s solicita apagado al invitado,
-R reinicia el hardware virtual y X fuerza el apagado. Estas dos últimas acciones
-piden confirmación. Los controles se aplican a VMs iniciadas en esa sesión.
+r reinicia el hardware virtual y x fuerza el apagado. F5 actualiza el inventario.
+Reiniciar y forzar el apagado
+piden confirmación. Las VMs iniciadas con Kemu siguen en ejecución al salir o
+cerrar la terminal. Al volver a abrir Kemu, el inventario recupera su estado y
+permite controlarlas.
 
 Enter abre los detalles de la VM. Tab y las flechas horizontales recorren los botones.
 Enter activa el botón seleccionado. L (minúscula) abre los logs de QEMU y Esc vuelve.
-Las gráficas muestran CPU del proceso (100 % por núcleo), RAM residente y tráfico total de su interfaz virtual.
+Las gráficas muestran CPU del proceso respecto a las vCPU asignadas, RAM
+residente y tráfico total de su interfaz virtual.

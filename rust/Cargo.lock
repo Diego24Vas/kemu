@@ -149,6 +149,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "inquire",
+ "libc",
  "serde",
  "serde_json",
  "sysinfo",

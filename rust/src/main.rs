@@ -1,7 +1,9 @@
+mod guest;
 mod mac;
 mod metrics;
 mod preferences;
 mod runtime;
+mod session;
 mod tui;
 mod vm;
 
@@ -32,6 +34,18 @@ impl ImageKind {
     }
 }
 
+fn confirm_action(question: &str, action: &str) -> Result<bool, InquireError> {
+    match Select::new(question, vec!["Cancelar", action])
+        .without_filtering()
+        .with_help_message("↑↓ elegir · Enter confirmar · Esc cancelar")
+        .prompt()
+    {
+        Ok(choice) => Ok(choice == action),
+        Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -53,13 +67,22 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    if command.as_deref() == Some("--session-worker".as_ref()) {
+        let disk = PathBuf::from(args.next().ok_or("Falta el disco de la sesión")?);
+        let start = PathBuf::from(
+            args.next()
+                .ok_or("Falta el archivo de inicio de la sesión")?,
+        );
+        return Ok(session::worker(&disk, &start)?);
+    }
     let home =
         env::home_dir().ok_or_else(|| io::Error::other("No se encontró tu carpeta personal."))?;
     let config_path = Preferences::config_path(&home);
     let mut preferences = Preferences::load(&config_path, &home)?;
 
-    let mut args = env::args_os().skip(1);
-    if let Some(cmd) = args.next() {
+    if let Some(cmd) = command {
         let arg = args.next().map(PathBuf::from);
         let iso = match args.next() {
             Some(flag) if cmd == "start" && flag == "--iso" => Some(PathBuf::from(

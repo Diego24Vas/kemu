@@ -32,7 +32,7 @@ struct DiskExtent {
     zero: bool,
 }
 
-fn check_disk_boot_source(path: &Path) -> Result<()> {
+fn disk_is_empty(path: &Path) -> Result<bool> {
     let output = Command::new("qemu-img")
         .args(["map", "-f", "qcow2", "--output=json"])
         .arg(path)
@@ -47,10 +47,7 @@ fn check_disk_boot_source(path: &Path) -> Result<()> {
         .into());
     }
     let extents: Vec<DiskExtent> = serde_json::from_slice(&output.stdout)?;
-    if extents.iter().all(|extent| extent.zero) {
-        return Err(format!("Disco vacío: {}. Usa Con ISO en la TUI o kemu start VM --iso RUTA para instalar el sistema.", path.display()).into());
-    }
-    Ok(())
+    Ok(extents.iter().all(|extent| extent.zero))
 }
 
 fn check_iso(image: &Path) -> Result<()> {
@@ -62,6 +59,20 @@ fn check_iso(image: &Path) -> Result<()> {
         .and_then(|mut file| file.read_exact(&mut [0]))
         .map_err(|error| format!("No se pudo leer la ISO {}: {error}", image.display()))?;
     Ok(())
+}
+
+fn boot_iso(path: &Path, cfg: &Value, requested: Option<&Path>) -> Result<Option<PathBuf>> {
+    let image = if let Some(image) = requested {
+        image.canonicalize()?
+    } else if !disk_is_empty(path)? {
+        return Ok(None);
+    } else if let Some(saved) = cfg["installation_iso"].as_str() {
+        PathBuf::from(saved)
+    } else {
+        return Err(format!("Disco vacío: {}. Usa Con ISO en la TUI o kemu start VM --iso RUTA para instalar el sistema.", path.display()).into());
+    };
+    check_iso(&image)?;
+    Ok(Some(image))
 }
 
 pub(super) fn inventory(home: &Path, p: &Preferences) -> Result<Vec<PathBuf>> {
@@ -111,6 +122,27 @@ pub(super) fn normalize_ram(input: &str) -> Option<String> {
     Some(format!("{amount}{unit}"))
 }
 
+pub(super) fn ram_mib(ram: &str) -> f64 {
+    let (amount, unit) = ram.split_at(ram.len() - 1);
+    let amount = f64::from(amount.parse::<u32>().expect("RAM normalizada"));
+    match unit {
+        "K" => amount / 1024.,
+        "M" => amount,
+        "G" => amount * 1024.,
+        "T" => amount * 1024. * 1024.,
+        _ => unreachable!("unidad de RAM normalizada"),
+    }
+}
+
+pub(super) fn ram_display(ram: &str) -> String {
+    match ram.as_bytes().last() {
+        Some(b'K' | b'M' | b'G' | b'T') => {
+            format!("{} {}iB", &ram[..ram.len() - 1], &ram[ram.len() - 1..])
+        }
+        _ => ram.to_owned(),
+    }
+}
+
 fn resources(cfg: &mut Value) -> Result<()> {
     let ram = Text::new("RAM (2 = 2 GiB, o escribe 512M)")
         .with_default(cfg["ram"].as_str().unwrap_or("2G"))
@@ -141,15 +173,18 @@ fn resources(cfg: &mut Value) -> Result<()> {
 
 fn start(
     path: &Path,
-    cfg: &Value,
-    iso: Option<&Path>,
-    sessions: Option<&mut runtime::Sessions>,
+    cfg: &mut Value,
+    requested_iso: Option<&Path>,
+    sessions: Option<&mut session::Sessions>,
 ) -> Result<()> {
     let lock = runtime::lock_disk(path)?;
-    if let Some(image) = iso {
-        check_iso(image)?;
-    } else {
-        check_disk_boot_source(path)?;
+    let iso = boot_iso(path, cfg, requested_iso)?;
+    if let Some(image) = iso.as_deref().filter(|_| requested_iso.is_some()) {
+        let saved = image.to_str().ok_or("Ruta de ISO no representable")?;
+        if cfg["installation_iso"] != saved {
+            cfg["installation_iso"] = json!(saved);
+            save(&path.with_extension("json"), cfg, false)?;
+        }
     }
     let ram = normalize_ram(cfg["ram"].as_str().unwrap_or("2G"))
         .ok_or("RAM inválida en la configuración. Corrígela con kemu edit.")?;
@@ -179,10 +214,14 @@ fn start(
         || (cfg["guest"].is_null()
             && path.parent().and_then(Path::file_name) == Some("windows".as_ref()));
     let mut cmd = Command::new(exe);
-    let cpu = cfg["cpu"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| cfg["cpu"].as_u64().unwrap_or(2).to_string());
+    let cpu = match &cfg["cpu"] {
+        Value::String(cpu) => cpu.trim().parse::<u32>().ok(),
+        Value::Number(cpu) => cpu.as_u64().and_then(|cpu| u32::try_from(cpu).ok()),
+        Value::Null => Some(2),
+        _ => None,
+    }
+    .filter(|&cpu| cpu > 0)
+    .ok_or("Cantidad de vCPU inválida. Corrígela con kemu edit.")?;
     cmd.args([
         "-accel",
         selected,
@@ -253,19 +292,17 @@ fn start(
             "order=c,strict=on"
         },
     ]);
-    if let Some(image) = iso {
+    if let Some(image) = iso.as_deref() {
         cmd.arg("-cdrom").arg(image);
     }
+    let key = path.canonicalize()?;
+    let machine = session::Machine::launch(&cmd, &key, lock, iso.is_some(), ram, cpu)?;
     if let Some(sessions) = sessions {
-        let key = path.canonicalize()?;
-        sessions.insert(
-            key,
-            runtime::Machine::launch(&mut cmd, lock, iso.is_some())?,
-        );
-        Ok(())
+        sessions.insert(key, machine);
     } else {
-        execute(&mut cmd)
+        println!("VM activa: {}", path.display());
     }
+    Ok(())
 }
 
 pub(super) fn dispatch(
@@ -275,7 +312,7 @@ pub(super) fn dispatch(
     home: &Path,
     config: &Path,
     p: &mut Preferences,
-    sessions: Option<&mut runtime::Sessions>,
+    sessions: Option<&mut session::Sessions>,
 ) -> Result<()> {
     match cmd {
         "help" | "--help" | "-h" => {
@@ -322,15 +359,17 @@ pub(super) fn dispatch(
     let meta = path.with_extension("json");
     if cmd == "delete" {
         let _lock = runtime::lock_disk(&path)?;
-        println!("Eliminar {} y {}", path.display(), meta.display());
-        if Some(Text::new("Confirma el nombre exacto").prompt()?.as_str())
-            == path.file_stem().and_then(|s| s.to_str())
-        {
-            disk_info(&path)?;
-            fs::remove_file(path)?;
-            if meta.exists() {
-                fs::remove_file(meta)?;
-            }
+        if sessions.is_none() {
+            println!("{}", path.file_stem().unwrap_or_default().to_string_lossy());
+        }
+        println!("Se borrarán permanentemente el disco y la configuración de la VM.");
+        if !confirm_action("¿Eliminar esta VM?", "Eliminar VM")? {
+            return Ok(());
+        }
+        disk_info(&path)?;
+        fs::remove_file(path)?;
+        if meta.exists() {
+            fs::remove_file(meta)?;
         }
         return Ok(());
     }
@@ -345,12 +384,27 @@ pub(super) fn dispatch(
         "show" => println!("{}", serde_json::to_string_pretty(&cfg)?),
         "edit" => {
             println!("{cfg}");
+            let options: Vec<_> = guest::OPTIONS.iter().map(|g| g.name).collect();
+            let current = guest::configured(&cfg, &path);
+            let name = Select::new("Sistema invitado", options)
+                .with_starting_cursor(
+                    guest::OPTIONS
+                        .iter()
+                        .position(|g| g.name == current.name)
+                        .unwrap(),
+                )
+                .prompt()?;
+            guest::OPTIONS
+                .iter()
+                .find(|g| g.name == name)
+                .unwrap()
+                .save(&mut cfg);
             resources(&mut cfg)?;
             if Confirm::new("¿Guardar cambios?").prompt()? {
                 save(&meta, &cfg, false)?;
             }
         }
-        "start" => start(&path, &cfg, iso, sessions)?,
+        "start" => start(&path, &mut cfg, iso, sessions)?,
         _ => unreachable!(),
     }
     Ok(())
@@ -362,7 +416,7 @@ fn create(
     home: &Path,
     config: &Path,
     p: &mut Preferences,
-    sessions: Option<&mut runtime::Sessions>,
+    sessions: Option<&mut session::Sessions>,
 ) -> Result<()> {
     let add = cmd == "add";
     let kind = if add {
@@ -395,7 +449,10 @@ fn create(
         return Ok(());
     };
     let name = form.name;
-    let cfg = form.config;
+    let mut cfg = form.config;
+    if let Some(iso) = image.as_deref().filter(|_| !add) {
+        cfg["installation_iso"] = json!(iso.to_str().ok_or("Ruta de ISO no representable")?);
+    }
     let size = form.size;
     let dest = p.volume_dir.join(format!("{name}.qcow2"));
     let meta = dest.with_extension("json");
@@ -425,7 +482,7 @@ fn create(
     }
     if !add {
         if let Some(iso) = image.as_deref() {
-            start(&dest, &cfg, Some(iso), sessions)?;
+            start(&dest, &mut cfg, Some(iso), sessions)?;
         } else {
             println!(
                 "Disco preparado. Usa Con ISO en la TUI o kemu start {name} --iso RUTA para instalar el sistema."
@@ -447,7 +504,7 @@ fn normalizes_ram_from_wizard_and_existing_config() {
 
 #[test]
 #[ignore = "requiere qemu-img"]
-fn rejects_empty_qcow2_and_accepts_allocated_data() {
+fn reuses_saved_iso_until_disk_contains_data() {
     let directory = tempfile::tempdir().unwrap();
     let empty = directory.path().join("empty.qcow2");
     execute(
@@ -458,7 +515,7 @@ fn rejects_empty_qcow2_and_accepts_allocated_data() {
     )
     .unwrap();
     assert!(
-        check_disk_boot_source(&empty)
+        boot_iso(&empty, &json!({}), None)
             .unwrap_err()
             .to_string()
             .starts_with("Disco vacío:")
@@ -473,5 +530,13 @@ fn rejects_empty_qcow2_and_accepts_allocated_data() {
             .arg(&occupied),
     )
     .unwrap();
-    check_disk_boot_source(&occupied).unwrap();
+    let iso = directory.path().join("installer.iso");
+    fs::write(&iso, [1]).unwrap();
+    let cfg = json!({"installation_iso": iso});
+    assert_eq!(boot_iso(&empty, &cfg, None).unwrap(), Some(iso.clone()));
+    assert_eq!(boot_iso(&occupied, &cfg, None).unwrap(), None);
+    assert_eq!(
+        boot_iso(&occupied, &cfg, Some(&iso)).unwrap(),
+        Some(iso.canonicalize().unwrap())
+    );
 }

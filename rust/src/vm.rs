@@ -27,7 +27,44 @@ fn disk_info(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-fn inventory(home: &Path, p: &Preferences) -> Result<Vec<PathBuf>> {
+#[derive(serde::Deserialize)]
+struct DiskExtent {
+    zero: bool,
+}
+
+fn check_disk_boot_source(path: &Path) -> Result<()> {
+    let output = Command::new("qemu-img")
+        .args(["map", "-f", "qcow2", "--output=json"])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("No se pudo comprobar el disco con qemu-img: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "No se pudo leer {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let extents: Vec<DiskExtent> = serde_json::from_slice(&output.stdout)?;
+    if extents.iter().all(|extent| extent.zero) {
+        return Err(format!("Disco vacío: {}. Usa Con ISO en la TUI o kemu start VM --iso RUTA para instalar el sistema.", path.display()).into());
+    }
+    Ok(())
+}
+
+fn check_iso(image: &Path) -> Result<()> {
+    use std::io::Read;
+    if !image.is_file() || !has_extension(image, "iso") {
+        return Err(format!("ISO inválida o inaccesible: {}", image.display()).into());
+    }
+    fs::File::open(image)
+        .and_then(|mut file| file.read_exact(&mut [0]))
+        .map_err(|error| format!("No se pudo leer la ISO {}: {error}", image.display()))?;
+    Ok(())
+}
+
+pub(super) fn inventory(home: &Path, p: &Preferences) -> Result<Vec<PathBuf>> {
     let mut disks = BTreeSet::new();
     for dir in [
         home.join("kemu/linux"),
@@ -61,7 +98,7 @@ fn save(path: &Path, cfg: &Value, new: bool) -> Result<()> {
 }
 
 // Bare numbers from the Rust wizard represent GiB. Python required a suffix.
-fn normalize_ram(input: &str) -> Option<String> {
+pub(super) fn normalize_ram(input: &str) -> Option<String> {
     let input = input.trim();
     let (digits, unit) = match input.as_bytes().last()?.to_ascii_uppercase() {
         unit @ (b'K' | b'M' | b'G' | b'T') => (&input[..input.len() - 1], unit as char),
@@ -102,11 +139,17 @@ fn resources(cfg: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn start(path: &Path, cfg: &Value, iso: Option<&Path>) -> Result<()> {
-    if let Some(image) = iso
-        && (!image.is_file() || !has_extension(image, "iso"))
-    {
-        return Err(format!("ISO inválida o inaccesible: {}", image.display()).into());
+fn start(
+    path: &Path,
+    cfg: &Value,
+    iso: Option<&Path>,
+    sessions: Option<&mut runtime::Sessions>,
+) -> Result<()> {
+    let lock = runtime::lock_disk(path)?;
+    if let Some(image) = iso {
+        check_iso(image)?;
+    } else {
+        check_disk_boot_source(path)?;
     }
     let ram = normalize_ram(cfg["ram"].as_str().unwrap_or("2G"))
         .ok_or("RAM inválida en la configuración. Corrígela con kemu edit.")?;
@@ -202,12 +245,27 @@ fn start(path: &Path, cfg: &Value, iso: Option<&Path>) -> Result<()> {
             ),
         ]);
     }
+    cmd.args([
+        "-boot",
+        if iso.is_some() {
+            "order=c,once=d,strict=on"
+        } else {
+            "order=c,strict=on"
+        },
+    ]);
     if let Some(image) = iso {
-        cmd.arg("-cdrom")
-            .arg(image)
-            .args(["-boot", "order=c,once=d"]);
+        cmd.arg("-cdrom").arg(image);
     }
-    execute(&mut cmd)
+    if let Some(sessions) = sessions {
+        let key = path.canonicalize()?;
+        sessions.insert(
+            key,
+            runtime::Machine::launch(&mut cmd, lock, iso.is_some())?,
+        );
+        Ok(())
+    } else {
+        execute(&mut cmd)
+    }
 }
 
 pub(super) fn dispatch(
@@ -217,6 +275,7 @@ pub(super) fn dispatch(
     home: &Path,
     config: &Path,
     p: &mut Preferences,
+    sessions: Option<&mut runtime::Sessions>,
 ) -> Result<()> {
     match cmd {
         "help" | "--help" | "-h" => {
@@ -226,7 +285,7 @@ pub(super) fn dispatch(
             println!("Reanudar una instalación: kemu start VM --iso RUTA");
             return Ok(());
         }
-        "install" | "add" => return create(cmd, arg, home, config, p),
+        "install" | "add" => return create(cmd, arg, home, config, p, sessions),
         "list" | "show" | "start" | "edit" | "delete" => (),
         _ => return Err(format!("Comando desconocido: {cmd}").into()),
     }
@@ -261,23 +320,8 @@ pub(super) fn dispatch(
         }
     };
     let meta = path.with_extension("json");
-    let _disk_guard = if matches!(cmd, "start" | "delete") {
-        let dir = path.parent().ok_or("Directorio inválido")?;
-        let locks = dir.join(".kemu-locks");
-        create_directory(&locks)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(locks.join(path.file_name().ok_or("Disco inválido")?))?;
-        lock.try_lock()
-            .map_err(|e| format!("VM ocupada o bloqueo no disponible: {e}"))?;
-        Some(lock)
-    } else {
-        None
-    };
     if cmd == "delete" {
+        let _lock = runtime::lock_disk(&path)?;
         println!("Eliminar {} y {}", path.display(), meta.display());
         if Some(Text::new("Confirma el nombre exacto").prompt()?.as_str())
             == path.file_stem().and_then(|s| s.to_str())
@@ -306,7 +350,7 @@ pub(super) fn dispatch(
                 save(&meta, &cfg, false)?;
             }
         }
-        "start" => start(&path, &cfg, iso)?,
+        "start" => start(&path, &cfg, iso, sessions)?,
         _ => unreachable!(),
     }
     Ok(())
@@ -318,6 +362,7 @@ fn create(
     home: &Path,
     config: &Path,
     p: &mut Preferences,
+    sessions: Option<&mut runtime::Sessions>,
 ) -> Result<()> {
     let add = cmd == "add";
     let kind = if add {
@@ -334,38 +379,26 @@ fn create(
         },
     };
     if let Some(src) = &image {
-        if !src.is_file() || !has_extension(src, kind.extension()) {
-            return Err("Imagen inválida".into());
-        }
-        if add && disk_info(src)?["format"] != "qcow2" {
-            return Err("Formato distinto de QCOW2".into());
+        if add {
+            if !has_extension(src, kind.extension())
+                || !src.is_file()
+                || disk_info(src)?["format"] != "qcow2"
+            {
+                return Err("El archivo debe ser un disco QCOW2 válido".into());
+            }
+        } else {
+            check_iso(src)?;
         }
     }
-    let name = Text::new("Nombre de VM").prompt()?;
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_alphanumeric() || "-_".contains(c))
-    {
-        return Err("Usa letras, números, guion o guion bajo".into());
-    }
+    let Some(form) = tui::creation_form(image.as_deref(), &p.volume_dir, add, sessions.is_some())?
+    else {
+        return Ok(());
+    };
+    let name = form.name;
+    let cfg = form.config;
+    let size = form.size;
     let dest = p.volume_dir.join(format!("{name}.qcow2"));
     let meta = dest.with_extension("json");
-    if dest.exists() || meta.exists() {
-        return Err("El destino ya existe. Elige otro nombre.".into());
-    }
-    let guest = Select::new("Sistema invitado", vec!["Linux", "Windows"]).prompt()?;
-    let mut cfg = json!({"guest":guest,"tipo_conexion":"NAT","ram":"2G","cpu":"2"});
-    resources(&mut cfg)?;
-    let size = if add {
-        None
-    } else {
-        Some(ask_size("Disco (GiB)", 20)?)
-    };
-    println!("{} {cfg}", dest.display());
-    if !Confirm::new("¿Crear la VM?").prompt()? {
-        return Ok(());
-    }
     create_directory(&p.volume_dir)?;
     let tmp = NamedTempFile::new_in(&p.volume_dir)?.into_temp_path();
     let mut tool = Command::new("qemu-img");
@@ -391,7 +424,13 @@ fn create(
         p.save(config)?;
     }
     if !add {
-        start(&dest, &cfg, image.as_deref())?;
+        if let Some(iso) = image.as_deref() {
+            start(&dest, &cfg, Some(iso), sessions)?;
+        } else {
+            println!(
+                "Disco preparado. Usa Con ISO en la TUI o kemu start {name} --iso RUTA para instalar el sistema."
+            );
+        }
     }
     Ok(())
 }
@@ -404,4 +443,35 @@ fn normalizes_ram_from_wizard_and_existing_config() {
     for invalid in ["", "0", "2GM", "+2", "∞"] {
         assert_eq!(normalize_ram(invalid), None);
     }
+}
+
+#[test]
+#[ignore = "requiere qemu-img"]
+fn rejects_empty_qcow2_and_accepts_allocated_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let empty = directory.path().join("empty.qcow2");
+    execute(
+        Command::new("qemu-img")
+            .args(["create", "-f", "qcow2"])
+            .arg(&empty)
+            .arg("1M"),
+    )
+    .unwrap();
+    assert!(
+        check_disk_boot_source(&empty)
+            .unwrap_err()
+            .to_string()
+            .starts_with("Disco vacío:")
+    );
+    let raw = directory.path().join("data.raw");
+    fs::write(&raw, [1; 512]).unwrap();
+    let occupied = directory.path().join("with-data.qcow2");
+    execute(
+        Command::new("qemu-img")
+            .args(["convert", "-f", "raw", "-O", "qcow2"])
+            .arg(raw)
+            .arg(&occupied),
+    )
+    .unwrap();
+    check_disk_boot_source(&occupied).unwrap();
 }

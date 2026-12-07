@@ -1,5 +1,8 @@
 mod mac;
+mod metrics;
 mod preferences;
+mod runtime;
+mod tui;
 mod vm;
 
 use std::{
@@ -75,34 +78,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             &home,
             &config_path,
             &mut preferences,
+            None,
         );
     }
-    loop {
-        let Some(cmd) = Select::new(
-            "Kemu",
-            vec![
-                "install",
-                "add",
-                "start",
-                "list",
-                "show",
-                "edit",
-                "delete",
-                "Ubicaciones",
-                "help",
-                "Salir",
-            ],
-        )
-        .prompt_skippable()?
-        else {
-            return Ok(());
-        };
-        match cmd {
-            "Salir" => return Ok(()),
-            "Ubicaciones" => configure_locations(&home, &config_path, &mut preferences)?,
-            _ => vm::dispatch(cmd, None, None, &home, &config_path, &mut preferences)?,
-        }
-    }
+    tui::run(&home, &config_path, &mut preferences)
 }
 
 fn choose_image(

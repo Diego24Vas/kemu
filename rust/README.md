@@ -13,3 +13,22 @@ QCOW2 independiente. El destino debe tener un nombre libre.
 Si falla el arranque, comprueba que QEMU esté en PATH, que KVM esté disponible
 y accesible en Linux o que Windows Hypervisor Platform esté habilitada en Windows.
 Para comprobar la CLI ejecuta `cargo test --locked`.
+
+Al ejecutar `kemu` se abre el inventario a pantalla completa. Navega con las
+flechas o con j/k. g inicia la VM seleccionada y b permite elegir una ISO
+para reanudar una instalación. Los formularios usan la terminal hasta
+terminar la operación. Pulsa q para salir del inventario.
+
+Desde el inventario, i y b abren el explorador de ISO y a abre el de QCOW2.
+Usa Enter para entrar en una carpeta o elegir un archivo, ← para subir y Tab
+para alternar entre ubicaciones. Pulsa / para filtrar los nombres de la carpeta
+actual, escribe el texto y pulsa Enter para aplicar el filtro.
+
+Al iniciar una VM desde la TUI, el inventario vuelve a estar disponible. En la VM
+seleccionada, p alterna pausa y reanudación, s solicita apagado al invitado,
+R reinicia el hardware virtual y X fuerza el apagado. Estas dos últimas acciones
+piden confirmación. Los controles se aplican a VMs iniciadas en esa sesión.
+
+Enter abre los detalles de la VM. Tab y las flechas horizontales recorren los botones.
+Enter activa el botón seleccionado. L (minúscula) abre los logs de QEMU y Esc vuelve.
+Las gráficas muestran CPU del proceso (100 % por núcleo), RAM residente y tráfico total de su interfaz virtual.

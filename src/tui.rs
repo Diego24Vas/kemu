@@ -220,17 +220,48 @@ thread_local! {
 }
 
 fn draw_header(out: &mut impl Write, width: u16, title: &str) -> io::Result<()> {
+    draw_header_with_notice(out, width, title, None).map(|_| ())
+}
+
+fn draw_header_with_notice(
+    out: &mut impl Write,
+    width: u16,
+    title: &str,
+    notice: Option<&str>,
+) -> io::Result<bool> {
     let indicators = HOST_USAGE.with(|usage| usage.borrow_mut().indicators(width));
     let usage_width = indicators
         .chars()
         .filter_map(UnicodeWidthChar::width)
         .sum::<usize>() as u16;
+    let mut notice_on_second_row = false;
     if let Some(x) = width.checked_sub(usage_width) {
         label(out, 0, 0, x.saturating_sub(2), title, Color::Cyan)?;
-        label(out, x, 0, usage_width, &indicators, Color::Cyan)
+        if let Some(notice) = notice {
+            let title_width = unicode_width::UnicodeWidthStr::width(title) as u16;
+            let notice_width = unicode_width::UnicodeWidthStr::width(notice) as u16;
+            let start = title_width.saturating_add(2);
+            let end = x.saturating_sub(2);
+            if end.saturating_sub(start) >= notice_width {
+                label(
+                    out,
+                    start + (end - start - notice_width) / 2,
+                    0,
+                    notice_width,
+                    notice,
+                    Color::Yellow,
+                )?;
+            } else {
+                notice_on_second_row = true;
+                let brief = "Actualización · kemu update";
+                label(out, 0, 1, width, brief, Color::Yellow)?;
+            }
+        }
+        label(out, x, 0, usage_width, &indicators, Color::Cyan)?;
     } else {
-        label(out, 0, 0, width, title, Color::Cyan)
+        label(out, 0, 0, width, title, Color::Cyan)?;
     }
+    Ok(notice_on_second_row)
 }
 
 fn installation_status(machine: Option<&session::Machine>, windows: bool) -> &'static str {
@@ -422,6 +453,7 @@ fn draw(
     status: &str,
     sessions: &session::Sessions,
     snapshots: Option<&SnapshotList>,
+    update_notice: Option<&str>,
 ) -> Result<()> {
     let (w, h) = terminal::size()?;
     let mut out = io::stdout().lock();
@@ -432,7 +464,7 @@ fn draw(
         let split = (u32::from(w) * 2 / 5) as u16;
         let active = disks.get(selected).and_then(|path| sessions.get(path));
         let paused = sessions.values().filter(|m| m.paused()).count();
-        draw_header(
+        let notice_on_second_row = draw_header_with_notice(
             &mut out,
             w,
             &format!(
@@ -445,18 +477,21 @@ fn draw(
                     .filter(|path| !sessions.contains_key(*path))
                     .count()
             ),
+            update_notice,
         )?;
-        label(
-            &mut out,
-            0,
-            1,
-            w,
-            installation_status(
-                active,
-                guests.get(selected).is_some_and(|g| g.name == "Windows"),
-            ),
-            Color::Yellow,
-        )?;
+        if !notice_on_second_row {
+            label(
+                &mut out,
+                0,
+                1,
+                w,
+                installation_status(
+                    active,
+                    guests.get(selected).is_some_and(|g| g.name == "Windows"),
+                ),
+                Color::Yellow,
+            )?;
+        }
         let panel_top = BODY_TOP;
         let padding = u16::from(h >= 12);
         let content_top = panel_top + 1 + padding;
@@ -1591,6 +1626,16 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     if !io::stdout().is_terminal() {
         return Err("Abre una terminal interactiva o ejecuta kemu help.".into());
     }
+    let (update_tx, update_rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Ok(Some(update)) = update::available() {
+            let _ = update_tx.send(format!(
+                "Actualización {} disponible · ejecuta kemu update",
+                update.tag
+            ));
+        }
+    });
+    let mut update_notice = None;
     let mut job: Option<CopyJob> = None;
     let mut last_report = String::new();
     let mut last_disk = None;
@@ -1727,6 +1772,9 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     continue;
                 }
             } else {
+                if let Ok(notice) = update_rx.try_recv() {
+                    update_notice = Some(notice);
+                }
                 draw(
                     p,
                     &guests,
@@ -1735,6 +1783,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     display_status,
                     &sessions,
                     snapshots,
+                    update_notice.as_deref(),
                 )?;
             }
             if !event::poll(HOST_REFRESH)? {

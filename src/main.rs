@@ -8,6 +8,7 @@ mod preferences;
 mod runtime;
 mod session;
 mod tui;
+mod update;
 mod vm;
 
 use std::{
@@ -79,6 +80,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .ok_or("Falta el archivo de inicio de la sesión")?,
         );
         return Ok(session::worker(&disk, &start)?);
+    }
+    if command.as_deref() == Some("update".as_ref()) {
+        if args.next().is_some() {
+            return Err("Uso: kemu update".into());
+        }
+        return update::install();
     }
     let home =
         env::home_dir().ok_or_else(|| io::Error::other("No se encontró tu carpeta personal."))?;

@@ -897,7 +897,7 @@ pub(super) fn dispatch(
     match cmd {
         "help" | "--help" | "-h" => {
             println!(
-                "kemu install [ISO] | add [QCOW2] | start [VM] | export VM CARPETA | restore CARPETA [VOLUMEN] | verify CARPETA [VOLUMEN] | history VM | doctor [VM] [--json] | status [VM] [--json] | pause VM | resume VM | shutdown VM | logs VM | list | show [VM] | edit [VM] | delete [VM] | help"
+                "kemu install [ISO] | add [QCOW2] | start [VM] | export VM CARPETA | restore CARPETA [VOLUMEN] | update | verify CARPETA [VOLUMEN] | history VM | doctor [VM] [--json] | status [VM] [--json] | pause VM | resume VM | shutdown VM | logs VM | list | show [VM] | edit [VM] | delete [VM] | help"
             );
             println!("Reanudar una instalación: kemu start VM --iso RUTA");
             return Ok(());

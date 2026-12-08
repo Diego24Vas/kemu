@@ -326,7 +326,7 @@ fn clone_preserves_snapshots_and_isolates_disk_and_ports() {
 
 type Files = std::collections::BTreeMap<String, (u64, String)>;
 
-fn checksum(mut input: impl std::io::Read) -> Result<String> {
+pub(crate) fn checksum(mut input: impl std::io::Read) -> Result<String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     #[cfg(unix)]

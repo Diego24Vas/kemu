@@ -51,6 +51,13 @@ Para revisar el plan, ejecuta `.\install.ps1 -Plan`. El script usa WinGet para i
 
 Después de instalar, ejecuta `kemu doctor` para comprobar QEMU y la aceleración disponible. Si la terminal aún no encuentra `kemu`, abre una nueva. En Linux también puedes usar la ruta que imprime el instalador.
 
+<details>
+<summary><strong>🔄 Actualizar Kemu</strong></summary>
+
+Si hay una versión nueva, Kemu muestra un aviso en el encabezado del inventario. Ejecuta `kemu update` desde la terminal. En Linux y Windows x86-64, el comando comprueba que la versión publicada procede de `main`, descarga el ejecutable y verifica su SHA-256 antes de sustituirlo. Las máquinas y preferencias se conservan en sus carpetas habituales.
+
+</details>
+
 <a id="primer-uso"></a>
 
 ## 🚀 Primer uso

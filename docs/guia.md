@@ -115,3 +115,7 @@ La TUI exporta, verifica, restaura o clona en segundo plano, con una operación 
 En **u → Ubicaciones → Administrar volúmenes registrados** puedes registrar una carpeta con un alias, elegir el destino predeterminado o retirar un volumen del inventario. Las carpetas desconectadas conservan su registro. El inventario reúne las VMs de los volúmenes disponibles e indica su procedencia. Una restauración por CLI a otro volumen lo registra automáticamente. Usa la ruta absoluta del QCOW2 cuando dos máquinas tengan el mismo nombre.
 
 Pulsa **o** desde el inventario o los detalles para consultar el diagnóstico de la VM seleccionada. La CLI admite `kemu doctor [VM] --json`. Desde los detalles, **h** muestra el historial. También puedes ejecutar `kemu history VM`. Kemu conserva los últimos 64 eventos por VM, con fecha UTC, entre sesiones. Una solicitud de apagado y el fin de la sesión aparecen como eventos distintos.
+
+## Publicar actualizaciones
+
+Aumenta la versión de Kemu en `Cargo.toml` y actualiza `Cargo.lock`. Integra los cambios en `main` y ejecuta el flujo **Publicar Kemu** desde esa rama en GitHub Actions. El flujo prueba y compila los ejecutables para Linux y Windows x86-64, crea la etiqueta de versión y publica los archivos en GitHub Releases. Los usuarios reciben el aviso al abrir el inventario y pueden instalar la versión con `kemu update`.

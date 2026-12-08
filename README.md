@@ -2,7 +2,7 @@
 
 **Kemu es una aplicación de terminal para crear, ejecutar y administrar máquinas virtuales con QEMU.** Puedes instalar un sistema desde una ISO o importar un disco QCOW2. Las máquinas siguen en ejecución cuando cierras Kemu y puedes retomar el control al volver a abrirlo.
 
-[![Estado de las pruebas de Kemu](https://github.com/Diego24Vas/kemu/actions/workflows/rust.yml/badge.svg?branch=migracion-rust)](https://github.com/Diego24Vas/kemu/actions/workflows/rust.yml?query=branch%3Amigracion-rust)
+[![Estado de las pruebas de Kemu](https://github.com/Diego24Vas/kemu/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/Diego24Vas/kemu/actions/workflows/rust.yml?query=branch%3Amain)
 [![Licencia GPLv3](https://img.shields.io/badge/licencia-GPLv3-blue)](LICENSE)
 
 [Funciones](#funciones) · [Instalación](#instalacion) · [Primer uso](#primer-uso) · [Referencia rápida](#referencia)

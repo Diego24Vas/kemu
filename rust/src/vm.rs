@@ -27,6 +27,107 @@ pub(super) fn disk_info(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+#[derive(Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct Snapshot {
+    pub id: String,
+    pub name: String,
+    pub date_sec: u32,
+    date_nsec: u32,
+    vm_state_size: u64,
+}
+
+pub(super) fn snapshots(path: &Path) -> Result<Vec<Snapshot>> {
+    let info = disk_info(path)?;
+    if info["format"] != "qcow2" {
+        return Err("Los snapshots requieren un disco QCOW2.".into());
+    }
+    let mut snapshots: Vec<Snapshot> = info
+        .get("snapshots")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    snapshots.sort_by_key(|snapshot| std::cmp::Reverse((snapshot.date_sec, snapshot.date_nsec)));
+    Ok(snapshots)
+}
+
+pub(super) enum SnapshotAction<'a> {
+    Create(&'a str),
+    Restore(&'a Snapshot),
+    Delete(&'a Snapshot),
+}
+
+pub(super) fn change_snapshot(path: &Path, action: SnapshotAction<'_>) -> Result<()> {
+    let _lock = runtime::lock_disk(path)?;
+    let cfg = read_config(&path.with_extension("json"))?;
+    let hardware = hardware_config(&cfg)?;
+    if hardware.uefi || hardware.secure_boot || hardware.tpm2 {
+        return Err("Los snapshots de disco requieren BIOS y TPM desactivado.".into());
+    }
+    let current = snapshots(path)?;
+    let (flag, target) = match action {
+        SnapshotAction::Create(name) => {
+            if name.is_empty()
+                || name.bytes().all(|byte| byte.is_ascii_digit())
+                || name.len() > 64
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            {
+                return Err(
+                    "Usa hasta 64 bytes de letras, números, espacios, guion o guion bajo. Evita nombres solo numéricos.".into(),
+                );
+            }
+            if current.iter().any(|s| s.name == name || s.id == name) {
+                return Err("Ya existe un snapshot con ese nombre o ID.".into());
+            }
+            ("-c", name)
+        }
+        SnapshotAction::Restore(snapshot) | SnapshotAction::Delete(snapshot) => {
+            if current
+                .iter()
+                .filter(|s| s.id == snapshot.name || s.name == snapshot.name)
+                .count()
+                != 1
+                || !current.contains(snapshot)
+            {
+                return Err(
+                    "El snapshot cambió o su nombre es ambiguo. Actualiza la lista.".into(),
+                );
+            }
+            if matches!(action, SnapshotAction::Restore(_)) && snapshot.vm_state_size != 0 {
+                return Err("Este snapshot incluye estado de ejecución y no admite restauración de solo disco.".into());
+            }
+            let flag = if matches!(action, SnapshotAction::Restore(_)) {
+                "-a"
+            } else {
+                "-d"
+            };
+            (flag, snapshot.name.as_str())
+        }
+    };
+    let output = Command::new("qemu-img")
+        .args(["snapshot", "-f", "qcow2", flag, target, "--"])
+        .arg(path)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "qemu-img: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn hardware_config(cfg: &Value) -> Result<session::Hardware> {
+    Ok(cfg
+        .get("hardware")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()?
+        .unwrap_or_default())
+}
+
 #[derive(serde::Deserialize)]
 struct DiskExtent {
     zero: bool,
@@ -229,11 +330,7 @@ fn start(
     let win = cfg["guest"] == "Windows"
         || (cfg["guest"].is_null()
             && path.parent().and_then(Path::file_name) == Some("windows".as_ref()));
-    let hw: session::Hardware = cfg
-        .get("hardware")
-        .map(|v| serde_json::from_value(v.clone()))
-        .transpose()?
-        .unwrap_or_default();
+    let hw = hardware_config(cfg)?;
     if hw.secure_boot && !hw.uefi {
         return Err("Secure Boot requiere UEFI".into());
     }

@@ -8,11 +8,13 @@ Puedes empezar con una ISO de instalación o importar un disco QCOW2 existente. 
 
 | Función | Qué puedes hacer |
 | --- | --- |
-| Crear e importar máquinas | Instalar un sistema desde una ISO o copiar un disco QCOW2 a tu inventario. |
+| Crear e importar máquinas | Instalar desde una ISO con opciones de firmware, Secure Boot y TPM 2.0 según el host, o importar un disco QCOW2. |
 | Configurar una VM | Ajustar RAM, vCPU y red. El editor muestra los valores anteriores y los nuevos antes de guardar. |
 | Controlar su ejecución | Iniciar, pausar, reanudar, reiniciar o solicitar el apagado al sistema invitado. |
 | Monitorizar recursos | Consultar gráficas en vivo de CPU, RAM, tráfico de red y lectura y escritura de disco. |
-| Inspeccionar la red | Consultar direcciones IP, puertos TCP en escucha, reenvíos NAT y cambios recientes en las escuchas. Pulsa **n** en Puertos para editar los reenvíos TCP de una VM apagada. |
+| Inspeccionar la red | Consultar direcciones IP, puertos TCP en escucha, reenvíos NAT y cambios recientes en recuadros separados. |
+| Editar reenvíos NAT | Agregar, editar y quitar reglas TCP desde la vista Puertos y revisar la lista antes de guardar. |
+| Gestionar snapshots | Crear, restaurar y eliminar snapshots de disco con nombre desde su propia pestaña. El recuadro de Hardware muestra los más recientes con su fecha y hora local. |
 | Revisar registros | Ver los mensajes de QEMU y consultar el registro de la última sesión después de apagar una VM. |
 
 La inspección de puertos requiere **QEMU Guest Agent** en el sistema invitado y un host Unix. Cuando el invitado proporciona esos datos, Kemu también muestra el proceso, el PID y el usuario asociados al puerto. [Guía técnica de Kemu](rust/README.md)
@@ -94,7 +96,10 @@ En Linux, el instalador detecta o instala una **Nerd Font** monoespaciada e indi
 
 1. Ejecuta `kemu` para abrir el inventario. Pulsa **i** para instalar desde una ISO o **a** para importar un QCOW2.
 2. Selecciona una máquina con **↑** y **↓**. Pulsa **g** para iniciarla o **Enter** para abrir sus detalles.
-3. En los detalles, pulsa **1** para ver recursos, **2** para consultar puertos o **l** para abrir los registros de QEMU.
+3. En los detalles, pulsa **1** para ver Recursos, **2** para entrar a Puertos, **3** para abrir Snapshots o **l** para ver los registros de QEMU.
+4. Con la VM apagada, pulsa **n** en Puertos para editar las reglas NAT. Pulsa **F2** para guardarlas. Se aplicarán en el próximo arranque.
+
+En **Snapshots**, pulsa **c** para crear un punto con nombre o usa **Tab** y **Enter** para seleccionar una acción. La gestión de snapshots de disco requiere una VM apagada con BIOS y TPM desactivado. Restaurar recupera el contenido del disco al momento del snapshot y descarta los cambios posteriores. [Guía de snapshots](rust/README.md#snapshots-de-disco)
 
 También puedes usar la línea de comandos:
 

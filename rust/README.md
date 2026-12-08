@@ -62,3 +62,17 @@ Enter para editarla y Supr para quitarla. Pulsa **F2** para guardar el conjunto
 de reglas y volver a Puertos. Esc cancela la edición del formulario o descarta
 los cambios pendientes al salir del editor. QEMU aplica las reglas guardadas en
 el próximo arranque de la VM.
+
+## Snapshots de disco
+
+Abre los detalles de una VM con Enter y pulsa **3**. Con la VM apagada,
+pulsa **c** para crear un snapshot con nombre. Usa ↑ o ↓ para seleccionar uno,
+**Enter** para restaurarlo o **Supr** para eliminarlo. Restaurar o eliminar
+requiere confirmación. También puedes recorrer los botones de **Acciones** con
+Tab y activarlos con Enter. El recuadro de Hardware muestra los snapshots más
+recientes con su fecha y hora local, según la zona horaria del equipo. En la
+pestaña puedes ver toda la lista.
+
+Los snapshots guardan el disco QCOW2. La gestión requiere BIOS y TPM
+desactivado. Al restaurar, se pierden los cambios del disco posteriores al
+punto seleccionado.

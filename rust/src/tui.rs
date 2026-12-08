@@ -76,12 +76,168 @@ fn machine_indicator(machine: Option<&session::Machine>) -> (&'static str, Color
     }
 }
 
+type SnapshotList = std::result::Result<Vec<vm::Snapshot>, String>;
+
+fn snapshot_timezone() -> (jiff::tz::TimeZone, &'static str) {
+    match jiff::tz::TimeZone::try_system() {
+        Ok(zone) => (zone, "Hora local"),
+        Err(_) => (jiff::tz::TimeZone::UTC, "UTC"),
+    }
+}
+
+fn snapshot_date(seconds: u32, zone: &jiff::tz::TimeZone) -> String {
+    // Every QCOW2 timestamp (u32 Unix seconds) fits in Jiff's range.
+    jiff::Timestamp::from_second(i64::from(seconds))
+        .expect("QCOW2 timestamp in range")
+        .to_zoned(zone.clone())
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+#[test]
+fn formats_snapshot_creation_in_selected_timezone() {
+    let santiago = jiff::tz::TimeZone::posix("<-04>4<-03>,M9.1.6/24,M4.1.6/24").unwrap();
+    assert_eq!(
+        snapshot_date(1_796_700_964, &santiago),
+        "2026-12-08 00:36:04"
+    );
+    assert_eq!(
+        snapshot_date(1_780_889_764, &santiago),
+        "2026-06-07 23:36:04"
+    );
+    assert_eq!(
+        snapshot_date(u32::MAX, &jiff::tz::TimeZone::UTC),
+        "2106-02-07 06:28:15"
+    );
+}
+
+fn draw_snapshot_panel(
+    out: &mut impl Write,
+    (x, y, width, height): (u16, u16, u16, u16),
+    snapshots: Option<&SnapshotList>,
+    selected: Option<usize>,
+) -> io::Result<()> {
+    let (zone, timezone_label) = snapshot_timezone();
+    let title = match snapshots {
+        Some(Ok(list)) => format!("Snapshots ({}) · {timezone_label}", list.len()),
+        _ => format!("Snapshots · {timezone_label}"),
+    };
+    panel(out, x, y, width, height, &title, Color::DarkBlue)?;
+    let inner_width = width - 4;
+    let padding = u16::from(height >= 6);
+    let content_y = y + 1 + padding;
+    let content_rows = height - 2 - 2 * padding;
+    let list = match snapshots {
+        Some(Ok(list)) if !list.is_empty() => list,
+        _ => {
+            let message = match snapshots {
+                Some(Ok(_)) => "Sin snapshots",
+                Some(Err(error)) => error,
+                None => "Apaga la VM para consultar el disco.",
+            };
+            for (row, line) in wrap_log(message, inner_width)
+                .iter()
+                .take(usize::from(content_rows))
+                .enumerate()
+            {
+                label(
+                    out,
+                    x + 2,
+                    content_y + row as u16,
+                    inner_width,
+                    line,
+                    Color::Grey,
+                )?;
+            }
+            return Ok(());
+        }
+    };
+    let compact = inner_width < 46 && content_rows >= 2;
+    let stride = if compact { 2 } else { 1 };
+    let visible = usize::from(content_rows / stride);
+    let selected = selected.map(|index| index.min(list.len() - 1));
+    let first = selected.map_or(0, |index| (index + 1).saturating_sub(visible));
+    for (row, snapshot) in list.iter().skip(first).take(visible).enumerate() {
+        let active = selected == Some(first + row);
+        let marker = if active { "›" } else { " " };
+        let color = if active { Color::Yellow } else { Color::White };
+        let date = snapshot_date(snapshot.date_sec, &zone);
+        let row = content_y + row as u16 * stride;
+        if compact {
+            label(
+                out,
+                x + 2,
+                row,
+                inner_width,
+                &format!("{marker} {}", snapshot.name),
+                color,
+            )?;
+            label(out, x + 2, row + 1, inner_width, &date, Color::Grey)?;
+        } else {
+            label(
+                out,
+                x + 2,
+                row,
+                inner_width,
+                &format!("{marker} {date}    {}", snapshot.name),
+                color,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn draw_hardware_panels(
+    out: &mut impl Write,
+    guest: &guest::Guest,
+    path: &Path,
+    (x, y, width, height): (u16, u16, u16, u16),
+    snapshots: Option<&SnapshotList>,
+) -> io::Result<()> {
+    let gap = u16::from(height >= 11) + u16::from(height >= 16);
+    let available = height - gap;
+    let hw_height = if available >= 10 {
+        (u32::from(available) * 3 / 5) as u16
+    } else {
+        height
+    };
+    let padding = u16::from(hw_height >= 9);
+    panel(
+        out,
+        x,
+        y,
+        width,
+        hw_height,
+        "\u{f2db} Hardware",
+        Color::DarkBlue,
+    )?;
+    draw_hardware(
+        out,
+        guest,
+        path,
+        x + 2,
+        y + 1 + padding,
+        width - 4,
+        usize::from(hw_height - 2 - 2 * padding),
+    )?;
+    if hw_height < height {
+        draw_snapshot_panel(
+            out,
+            (x, y + hw_height + gap, width, height - hw_height - gap),
+            snapshots,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 fn draw(
     guests: &[&guest::Guest],
     disks: &[PathBuf],
     selected: usize,
     status: &str,
     sessions: &session::Sessions,
+    snapshots: Option<&SnapshotList>,
 ) -> Result<()> {
     let (w, h) = terminal::size()?;
     let mut out = io::stdout().lock();
@@ -140,19 +296,21 @@ fn draw(
             "\u{f108} Máquinas",
             Color::DarkCyan,
         )?;
-        panel(
-            &mut out,
-            split,
-            panel_top,
-            w - split,
-            height,
-            if active.is_some() {
-                "\u{f080} Recursos en vivo"
-            } else {
-                "\u{f2db} Hardware"
-            },
-            Color::DarkBlue,
-        )?;
+        if active.is_some() || disks.is_empty() {
+            panel(
+                &mut out,
+                split,
+                panel_top,
+                w - split,
+                height,
+                if active.is_some() {
+                    "\u{f080} Recursos en vivo"
+                } else {
+                    "\u{f2db} Hardware"
+                },
+                Color::DarkBlue,
+            )?;
+        }
         let rows = usize::from(height - 2 - padding);
         let first = (selected + 1).saturating_sub(rows);
         for (i, path) in disks.iter().enumerate().skip(first).take(rows) {
@@ -187,14 +345,13 @@ fn draw(
                 3,
             )?;
         } else if let Some(path) = disks.get(selected) {
-            draw_hardware(
+            let gutter = u16::from(w >= 60);
+            draw_hardware_panels(
                 &mut out,
                 guests[selected],
                 path,
-                split + 2,
-                content_top,
-                w - split - 4,
-                rows,
+                (split + gutter, panel_top, w - split - gutter, height),
+                snapshots,
             )?;
         } else {
             label(
@@ -728,15 +885,19 @@ fn draw_hardware(
         value => value.to_string(),
     };
     let network = cfg["tipo_conexion"].as_str().unwrap_or("NAT");
-    let separator = usize::from(rows >= 8);
+    let stride = if rows >= 10 { 2 } else { 1 };
     let fields = [
-        (0, guest.icon, "Sistema", guest.name),
-        (1 + separator, "\u{efc5}", "RAM", ram.as_str()),
-        (2 + separator, "\u{f2db}", "vCPU", cpu.as_str()),
-        (3 + separator, "\u{f0e8}", "Red", network),
+        (guest.icon, "Sistema", guest.name),
+        ("\u{efc5}", "RAM", ram.as_str()),
+        ("\u{f2db}", "vCPU", cpu.as_str()),
+        ("\u{f0e8}", "Red", network),
     ];
-    let value_offset = 11;
-    for (row, icon, field, value) in fields.into_iter().take_while(|field| field.0 < rows) {
+    let value_offset = if width >= 34 { 15 } else { 11 };
+    for (index, (icon, field, value)) in fields.into_iter().enumerate() {
+        let row = index * stride;
+        if row >= rows {
+            break;
+        }
         label(
             out,
             x,
@@ -755,7 +916,7 @@ fn draw_hardware(
         )?;
     }
 
-    let disk_row = 4 + separator * 2;
+    let disk_row = 4 * stride;
     if disk_row < rows {
         let y = y + disk_row as u16;
         label(out, x, y, width, "\u{f0a0} Disco", Color::Grey)?;
@@ -791,6 +952,23 @@ fn port_panel_layout(height: u16) -> ([u16; 3], u16) {
     ([listeners, nat, content - listeners - nat], gap)
 }
 
+const SNAPSHOT_BUTTONS: [Button; 4] = [
+    ("c Crear", "snapshot-create"),
+    ("↵ Restaurar", "snapshot-restore"),
+    ("Supr Eliminar", "snapshot-delete"),
+    ("F5 Actualizar", "refresh"),
+];
+
+#[derive(Clone, Copy, Default)]
+struct SnapshotSelection {
+    index: usize,
+    button: Option<usize>,
+}
+
+fn snapshot_buttons(can_manage: bool, has_snapshots: bool) -> [bool; 4] {
+    [can_manage, has_snapshots, has_snapshots, true]
+}
+
 fn details(
     guest: &guest::Guest,
     path: &Path,
@@ -798,6 +976,8 @@ fn details(
     button: usize,
     ports: Option<usize>,
     port_scroll: &mut usize,
+    snapshot_selection: Option<SnapshotSelection>,
+    snapshots: Option<&SnapshotList>,
     log_offset: Option<usize>,
     history: &[String],
     status: &str,
@@ -820,54 +1000,34 @@ fn details(
     }
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let (icon, state_color) = machine_indicator(machine);
+    let title = format!("KEMU  ◆  {} {name} · {}", guest.icon, guest.name);
+    let tabs = if logs {
+        "Logs"
+    } else if snapshot_selection.is_some() {
+        "1 Recursos  2 Puertos  [3 Snapshots]"
+    } else if ports.is_some() {
+        "1 Recursos  [2 Puertos]  3 Snapshots"
+    } else {
+        "[1 Recursos]  2 Puertos  3 Snapshots"
+    };
+    let title_width: usize = title.chars().filter_map(UnicodeWidthChar::width).sum();
+    let tab_width = tabs.len() as u16;
+    let tab_x = (w - tab_width) / 2;
+    let tab_y = u16::from(title_width + 5 > usize::from(tab_x));
     label(&mut out, 0, 0, 1, icon, state_color)?;
-    label(
-        &mut out,
-        2,
-        0,
-        w - 2,
-        &format!(
-            "KEMU  ◆  {} {name} · {}  /  {}",
-            guest.icon,
-            guest.name,
-            if logs {
-                "Logs"
-            } else if ports.is_some() {
-                "1 Recursos · [2 Puertos]"
-            } else {
-                "[1 Recursos] · 2 Puertos"
-            }
-        ),
-        Color::Cyan,
-    )?;
-    label(
-        &mut out,
-        0,
-        1,
-        w,
-        installation_status(machine, guest.name == "Windows"),
-        Color::Yellow,
-    )?;
+    label(&mut out, 2, 0, w - 2, &title, Color::Cyan)?;
+    label(&mut out, tab_x, tab_y, tab_width, tabs, Color::Cyan)?;
     let body_height = if logs { h - 4 } else { h - 8 };
     let rows = usize::from(body_height - 2);
-    if logs || (machine.is_none() && ports.is_none()) {
-        let title = if logs {
-            "Logs de QEMU"
-        } else {
-            "Máquina virtual"
-        };
+    if logs {
         panel(
             &mut out,
             0,
             2,
             w,
             body_height,
-            &format!("{} {title}", guest.icon),
-            if logs {
-                Color::DarkBlue
-            } else {
-                Color::DarkCyan
-            },
+            "Logs de QEMU",
+            Color::DarkBlue,
         )?;
     }
     if logs {
@@ -901,6 +1061,13 @@ fn details(
         for (i, line) in wrapped[start..end].iter().enumerate() {
             label(&mut out, 2, 3 + i as u16, w - 4, line, Color::White)?;
         }
+    } else if let Some(selection) = snapshot_selection {
+        draw_snapshot_panel(
+            &mut out,
+            (0, 2, w, body_height),
+            snapshots,
+            Some(selection.index),
+        )?;
     } else if let Some(offset) = ports {
         let listeners = machine.and_then(|m| m.network().ports.as_ref());
         let title = listeners.map_or_else(
@@ -1056,18 +1223,32 @@ fn details(
     } else if let Some(m) = machine {
         draw_charts(&mut out, m, w, h)?;
     } else {
-        let padding = usize::from(rows >= 9);
-        draw_hardware(
-            &mut out,
-            guest,
-            path,
-            2,
-            3 + padding as u16,
-            w - 4,
-            rows - padding,
-        )?;
+        draw_hardware_panels(&mut out, guest, path, (0, 2, w, body_height), snapshots)?;
     }
-    if !logs {
+    if let Some(selection) = snapshot_selection.filter(|_| !logs) {
+        panel(&mut out, 0, h - 6, w, 4, "Acciones", Color::DarkCyan)?;
+        let has_snapshots = matches!(snapshots, Some(Ok(list)) if !list.is_empty());
+        let enabled = snapshot_buttons(machine.is_none(), has_snapshots);
+        let columns = if w >= 68 { 4 } else { 2 };
+        let width = (w - 4) / columns;
+        for (i, ((title, _), enabled)) in SNAPSHOT_BUTTONS.iter().zip(enabled).enumerate() {
+            let i_col = i as u16;
+            label(
+                &mut out,
+                2 + (i_col % columns) * width,
+                h - 5 + i_col / columns,
+                width,
+                &format!("[{title}]"),
+                if !enabled {
+                    Color::DarkGrey
+                } else if selection.button == Some(i) {
+                    Color::Yellow
+                } else {
+                    Color::Cyan
+                },
+            )?;
+        }
+    } else if !logs {
         panel(&mut out, 0, h - 6, w, 4, "Acciones", Color::DarkCyan)?;
         for (i, (title, _)) in buttons(machine.map(|m| m.paused())).iter().enumerate() {
             let col = (w - 4) / 4;
@@ -1085,7 +1266,12 @@ fn details(
             )?;
         }
     }
-    label(&mut out, 0, h.saturating_sub(2), w, status, Color::Yellow)?;
+    let notice = if status.is_empty() {
+        installation_status(machine, guest.name == "Windows")
+    } else {
+        status
+    };
+    label(&mut out, 0, h - 2, w, notice, Color::Yellow)?;
     label(
         &mut out,
         0,
@@ -1093,6 +1279,8 @@ fn details(
         w,
         if logs {
             "↑ ↓ desplazar   Esc volver"
+        } else if snapshot_selection.is_some() {
+            "↑↓ lista · Tab/↵ acciones · Esc"
         } else if ports.is_some() {
             "n editor NAT   ↑↓ puerto   RePág/AvPág desplazar   Esc volver"
         } else {
@@ -1112,6 +1300,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     let mut detail = None::<PathBuf>;
     let mut ports = None::<usize>;
     let mut port_scroll = 0;
+    let mut snapshot_selection = None;
     let mut logs = false;
     let mut log_offset: usize = 0;
     let mut button = 0usize;
@@ -1132,6 +1321,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             .collect();
         selected = selected.min(disks.len().saturating_sub(1));
         let screen = Screen::enter()?;
+        let mut snapshot_cache: Option<(PathBuf, SnapshotList)> = None;
         let action = loop {
             sessions.retain(|path, m| {
                 if m.finished() {
@@ -1158,6 +1348,22 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     sessions.insert(path.clone(), machine);
                 }
             }
+            let current_path = detail.as_ref().or_else(|| disks.get(selected));
+            if let Some(path) = current_path.filter(|path| !sessions.contains_key(*path)) {
+                if snapshot_cache
+                    .as_ref()
+                    .is_none_or(|(cached, _)| cached != path)
+                {
+                    snapshot_cache = Some((
+                        path.clone(),
+                        vm::snapshots(path)
+                            .map_err(|error| format!("No se pudo leer el disco: {error}")),
+                    ));
+                }
+            } else {
+                snapshot_cache = None;
+            }
+            let snapshots = snapshot_cache.as_ref().map(|(_, snapshots)| snapshots);
             if let Some(path) = detail.as_ref() {
                 if let Some(i) = disks.iter().position(|p| p == path) {
                     selected = i;
@@ -1169,6 +1375,8 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         button,
                         ports,
                         &mut port_scroll,
+                        snapshot_selection,
+                        snapshots,
                         logs.then_some(log_offset),
                         archive.get(path).map(Vec::as_slice).unwrap_or_default(),
                         &status,
@@ -1178,7 +1386,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     continue;
                 }
             } else {
-                draw(&guests, &disks, selected, &status, &sessions)?;
+                draw(&guests, &disks, selected, &status, &sessions, snapshots)?;
             }
             if !event::poll(std::time::Duration::from_secs(1))? {
                 continue;
@@ -1229,12 +1437,57 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     }
                     _ if logs => continue,
                     KeyCode::Char('1') => {
+                        snapshot_selection = None;
                         ports = None;
                         continue;
                     }
                     KeyCode::Char('2') => {
+                        snapshot_selection = None;
                         ports = Some(0);
                         port_scroll = 0;
+                        continue;
+                    }
+                    KeyCode::Char('3') => {
+                        ports = None;
+                        snapshot_selection = Some(SnapshotSelection::default());
+                        continue;
+                    }
+                    KeyCode::F(5) => break "refresh",
+                    _ if snapshot_selection.is_some() => {
+                        let selection = snapshot_selection.as_mut().unwrap();
+                        let len = snapshots
+                            .and_then(|result| result.as_ref().ok())
+                            .map_or(0, Vec::len);
+                        selection.index = selection.index.min(len.saturating_sub(1));
+                        let enabled = snapshot_buttons(machine.is_none(), len > 0);
+                        match key.code {
+                            KeyCode::Up | KeyCode::Down => {
+                                if selection.button.take().is_none() {
+                                    selection.index = if key.code == KeyCode::Up {
+                                        selection.index.saturating_sub(1)
+                                    } else {
+                                        (selection.index + 1).min(len.saturating_sub(1))
+                                    };
+                                }
+                            }
+                            KeyCode::Tab | KeyCode::Right => {
+                                let start = selection.button.map_or(0, |button| button + 1);
+                                selection.button = (start..enabled.len()).find(|&i| enabled[i]);
+                            }
+                            KeyCode::BackTab | KeyCode::Left => {
+                                let end = selection.button.unwrap_or(enabled.len());
+                                selection.button = (0..end).rev().find(|&i| enabled[i]);
+                            }
+                            KeyCode::Char('c') if enabled[0] => break SNAPSHOT_BUTTONS[0].1,
+                            KeyCode::Delete if enabled[2] => break SNAPSHOT_BUTTONS[2].1,
+                            KeyCode::Enter => {
+                                let button = selection.button.unwrap_or(1);
+                                if enabled[button] {
+                                    break SNAPSHOT_BUTTONS[button].1;
+                                }
+                            }
+                            _ => (),
+                        }
                         continue;
                     }
                     KeyCode::Char('n') if ports.is_some() => break "nat",
@@ -1309,6 +1562,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 KeyCode::Char('u') => break "locations",
                 KeyCode::Enter if !disks.is_empty() => {
                     detail = disks.get(selected).cloned();
+                    snapshot_selection = None;
                     ports = None;
                     button = 0;
                     logs = false;
@@ -1321,6 +1575,14 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             }
         };
         let result = (|| -> Result<()> {
+            if action.starts_with("snapshot-") {
+                let target = snapshot_cache
+                    .as_ref()
+                    .and_then(|(_, result)| result.as_ref().ok())
+                    .and_then(|list| list.get(snapshot_selection.unwrap_or_default().index));
+                status = snapshot_prompt(&disks[selected], action, target)?.unwrap_or_default();
+                return Ok(());
+            }
             if action == "nat" {
                 if edit_nat(&disks[selected])? {
                     status = "Reenvíos NAT guardados. Se aplicarán en el próximo arranque.".into();
@@ -1445,11 +1707,58 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 launch_error_summary(&error).into()
             }
             Err(e) => e.to_string(),
-            Ok(()) if action == "nat" => status,
+            Ok(()) if action == "nat" || action.starts_with("snapshot-") => status,
             Ok(()) if action == "shutdown" => "Apagado solicitado al invitado".into(),
             Ok(()) => String::new(),
         };
     }
+}
+
+fn snapshot_prompt(
+    path: &Path,
+    action: &str,
+    target: Option<&vm::Snapshot>,
+) -> Result<Option<String>> {
+    terminal::disable_raw_mode()?;
+    execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0), Show)?;
+    println!(
+        "KEMU  ◆  Snapshots · {}",
+        path.file_stem().unwrap_or_default().to_string_lossy()
+    );
+    if action == "snapshot-create" {
+        let Some(name) = Text::new("Nombre del snapshot").prompt_skippable()? else {
+            return Ok(None);
+        };
+        vm::change_snapshot(path, vm::SnapshotAction::Create(name.trim()))?;
+        return Ok(Some("Snapshot creado.".into()));
+    }
+    let target = target.ok_or("Selecciona un snapshot.")?;
+    let (zone, timezone_label) = snapshot_timezone();
+    println!(
+        "{} · {} ({timezone_label})",
+        target.name.escape_default(),
+        snapshot_date(target.date_sec, &zone)
+    );
+    let (question, option, operation, success) = if action == "snapshot-restore" {
+        (
+            "¿Restaurar el disco? Se perderán los cambios posteriores.",
+            "Restaurar snapshot",
+            vm::SnapshotAction::Restore(target),
+            "Snapshot restaurado.",
+        )
+    } else {
+        (
+            "¿Eliminar este punto de restauración?",
+            "Eliminar snapshot",
+            vm::SnapshotAction::Delete(target),
+            "Snapshot eliminado.",
+        )
+    };
+    if !confirm_action(question, option)? {
+        return Ok(None);
+    }
+    vm::change_snapshot(path, operation)?;
+    Ok(Some(success.into()))
 }
 
 fn nat_fields(rule: Option<&vm::NatRule>) -> [String; 2] {

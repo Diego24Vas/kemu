@@ -85,6 +85,18 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut preferences = Preferences::load(&config_path, &home)?;
 
     if let Some(cmd) = command {
+        if cmd == "status" {
+            let mut json = false;
+            let mut target = None;
+            for arg in args {
+                if arg == "--json" && !json {
+                    json = true;
+                } else if arg == "--json" || target.replace(PathBuf::from(arg)).is_some() {
+                    return Err("Uso: kemu status [VM] [--json]".into());
+                }
+            }
+            return vm::status(&home, &preferences, target.as_deref(), json);
+        }
         let arg = args.next().map(PathBuf::from);
         let iso = match args.next() {
             Some(flag) if cmd == "start" && flag == "--iso" => Some(PathBuf::from(

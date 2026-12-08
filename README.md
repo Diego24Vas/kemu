@@ -107,6 +107,11 @@ También puedes usar la línea de comandos:
 kemu list
 kemu doctor
 kemu doctor mi-vm
+kemu status --json
+kemu pause mi-vm
+kemu resume mi-vm
+kemu shutdown mi-vm
+kemu logs mi-vm
 kemu show mi-vm
 kemu edit mi-vm
 kemu help

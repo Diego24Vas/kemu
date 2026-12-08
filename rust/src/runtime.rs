@@ -108,7 +108,9 @@ impl Qemu {
     }
     pub fn control(&mut self, action: &str) -> io::Result<()> {
         match action {
-            "pause" => {
+            "stop" if self.paused => Ok(()),
+            "resume" if !self.paused => Ok(()),
+            "stop" | "resume" | "pause" => {
                 self.command(if self.paused { "cont" } else { "stop" })?;
                 self.paused = !self.paused;
                 Ok(())
@@ -241,7 +243,9 @@ fn controls_headless_qemu() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     other.sample();
     assert_eq!(other.metrics.charts(1, 128.).len(), 5);
-    for action in ["pause", "pause", "reset", "shutdown", "quit"] {
+    for action in [
+        "stop", "stop", "resume", "resume", "pause", "pause", "reset", "shutdown", "quit",
+    ] {
         machine.control(action).unwrap();
     }
     assert!(machine.child.wait().unwrap().success());

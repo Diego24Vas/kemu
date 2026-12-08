@@ -610,6 +610,45 @@ fn start(
     Ok(())
 }
 
+fn matches_vm(disk: &Path, name: &Path) -> bool {
+    disk == name
+        || disk.file_stem() == Some(name.as_os_str())
+        || disk.file_name() == Some(name.as_os_str())
+}
+
+pub(super) fn status(
+    home: &Path,
+    prefs: &Preferences,
+    name: Option<&Path>,
+    json_output: bool,
+) -> Result<()> {
+    let disks: Vec<_> = inventory(home, prefs)?
+        .into_iter()
+        .filter(|disk| name.is_none_or(|n| matches_vm(disk, n)))
+        .collect();
+    if name.is_some() && disks.len() != 1 {
+        return Err("Indica una VM existente y única por nombre o ruta.".into());
+    }
+    let mut rows = Vec::new();
+    for disk in disks {
+        let (state, label) = match session::Machine::connect(&disk) {
+            Some(machine) if machine.paused() => ("paused", "Pausada"),
+            Some(_) => ("running", "En ejecución"),
+            None if runtime::disk_locked(&disk)? => ("unknown", "Disco ocupado"),
+            None => ("stopped", "Apagada"),
+        };
+        if json_output {
+            rows.push(json!({"path":disk,"state":state}));
+        } else {
+            println!("{}    {label}", disk.display());
+        }
+    }
+    if json_output {
+        println!("{}", serde_json::to_string(&rows)?);
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(
     cmd: &str,
     arg: Option<PathBuf>,
@@ -622,13 +661,17 @@ pub(super) fn dispatch(
     match cmd {
         "help" | "--help" | "-h" => {
             println!(
-                "kemu install [ISO] | add [QCOW2] | start [VM] | doctor [VM] | list | show [VM] | edit [VM] | delete [VM] | help"
+                "kemu install [ISO] | add [QCOW2] | start [VM] | doctor [VM] | status [VM] [--json] | pause VM | resume VM | shutdown VM | logs VM | list | show [VM] | edit [VM] | delete [VM] | help"
             );
             println!("Reanudar una instalación: kemu start VM --iso RUTA");
             return Ok(());
         }
         "install" | "add" => return create(cmd, arg, home, config, p, sessions),
         "doctor" if arg.is_none() => return doctor(None),
+        "pause" | "resume" | "shutdown" | "logs" if arg.is_none() => {
+            return Err("Indica el nombre o la ruta de la VM.".into());
+        }
+        "pause" | "resume" | "shutdown" | "logs" => (),
         "doctor" | "list" | "show" | "start" | "edit" | "delete" => (),
         _ => return Err(format!("Comando desconocido: {cmd}").into()),
     }
@@ -641,17 +684,14 @@ pub(super) fn dispatch(
     }
     let matches: Vec<_> = disks
         .into_iter()
-        .filter(|d| {
-            arg.as_ref().is_none_or(|n| {
-                d == n
-                    || d.file_stem() == Some(n.as_os_str())
-                    || d.file_name() == Some(n.as_os_str())
-            })
-        })
+        .filter(|d| arg.as_ref().is_none_or(|n| matches_vm(d, n)))
         .collect();
     let path = match matches.as_slice() {
         [] => return Err("No se encontró la VM".into()),
         [one] => one.clone(),
+        _ if matches!(cmd, "pause" | "resume" | "shutdown" | "logs") => {
+            return Err("Nombre ambiguo. Indica la ruta de la VM.".into());
+        }
         _ => {
             let i = Select::new(
                 "VM",
@@ -662,6 +702,34 @@ pub(super) fn dispatch(
             matches[i].clone()
         }
     };
+    if cmd == "logs" {
+        let logs = match session::Machine::connect(&path) {
+            Some(machine) => machine.logs(),
+            None => match session::saved_logs(&path) {
+                Ok(lines) => lines,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+                Err(e) => return Err(e.into()),
+            },
+        };
+        for line in logs {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    if matches!(cmd, "pause" | "resume" | "shutdown") {
+        let mut machine = session::Machine::connect(&path)
+            .ok_or("La VM no tiene una sesión activa disponible.")?;
+        machine.control(if cmd == "pause" { "stop" } else { cmd })?;
+        println!(
+            "{}",
+            match cmd {
+                "pause" => "VM pausada.",
+                "resume" => "VM en ejecución.",
+                _ => "Apagado solicitado al invitado.",
+            }
+        );
+        return Ok(());
+    }
     let meta = path.with_extension("json");
     if cmd == "doctor" {
         return doctor(Some(&path));

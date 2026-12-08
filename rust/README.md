@@ -51,7 +51,14 @@ En Puertos, ↑ y ↓ seleccionan el puerto. RePág y AvPág recorren los detall
 El agente consulta las escuchas TCP cada cinco segundos. Los últimos 32 cambios
 se conservan durante la sesión de la VM y se muestran con hora UTC.
 
-Para reenviar un puerto TCP con NAT, añade al JSON de la VM, por ejemplo,
-`"reenvios_tcp": [{"host": "127.0.0.1:2222", "guest_port": 22}]`.
-Al volver a iniciar la VM, QEMU aplica la regla y Puertos muestra el acceso
-desde el host. La dirección 127.0.0.1 limita ese acceso al propio host.
+Para configurar reenvíos TCP, apaga la VM, abre sus detalles con Enter y pulsa
+**2** para ir a Puertos. Pulsa **n** para abrir el editor NAT. Completa el
+formulario y pulsa Enter en el puerto invitado o en **Agregar regla**. Por
+ejemplo, `127.0.0.1:2222` como dirección del host y `22` como puerto invitado
+permiten acceder al puerto TCP 22 desde el propio host.
+
+Usa Tab para llegar a **Reglas agregadas**, ↑ y ↓ para seleccionar una regla,
+Enter para editarla y Supr para quitarla. Pulsa **F2** para guardar el conjunto
+de reglas y volver a Puertos. Esc cancela la edición del formulario o descarta
+los cambios pendientes al salir del editor. QEMU aplica las reglas guardadas en
+el próximo arranque de la VM.

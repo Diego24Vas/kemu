@@ -12,7 +12,7 @@ Puedes empezar con una ISO de instalación o importar un disco QCOW2 existente. 
 | Configurar una VM | Ajustar RAM, vCPU y red. El editor muestra los valores anteriores y los nuevos antes de guardar. |
 | Controlar su ejecución | Iniciar, pausar, reanudar, reiniciar o solicitar el apagado al sistema invitado. |
 | Monitorizar recursos | Consultar gráficas en vivo de CPU, RAM, tráfico de red y lectura y escritura de disco. |
-| Inspeccionar la red | Consultar direcciones IP, puertos TCP en escucha, reenvíos NAT configurados y cambios recientes en las escuchas. |
+| Inspeccionar la red | Consultar direcciones IP, puertos TCP en escucha, reenvíos NAT y cambios recientes en las escuchas. Pulsa **n** en Puertos para editar los reenvíos TCP de una VM apagada. |
 | Revisar registros | Ver los mensajes de QEMU y consultar el registro de la última sesión después de apagar una VM. |
 
 La inspección de puertos requiere **QEMU Guest Agent** en el sistema invitado y un host Unix. Cuando el invitado proporciona esos datos, Kemu también muestra el proceso, el PID y el usuario asociados al puerto. [Guía técnica de Kemu](rust/README.md)

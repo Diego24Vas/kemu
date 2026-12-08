@@ -783,6 +783,14 @@ fn draw_hardware(
     Ok(())
 }
 
+fn port_panel_layout(height: u16) -> ([u16; 3], u16) {
+    let gap = u16::from(height >= 13);
+    let content = height.saturating_sub(6 + 2 * gap).max(3);
+    let listeners = content / 2;
+    let nat = (content - listeners) / 2;
+    ([listeners, nat, content - listeners - nat], gap)
+}
+
 fn details(
     guest: &guest::Guest,
     path: &Path,
@@ -798,7 +806,7 @@ fn details(
     let (w, h) = terminal::size()?;
     let mut out = io::stdout().lock();
     queue!(out, Clear(ClearType::All))?;
-    if w < 36 || h < 13 {
+    if w < 36 || h < if ports.is_some() && !logs { 17 } else { 13 } {
         label(
             &mut out,
             0,
@@ -842,7 +850,7 @@ fn details(
     )?;
     let body_height = if logs { h - 4 } else { h - 8 };
     let rows = usize::from(body_height - 2);
-    if logs || machine.is_none() {
+    if logs || (machine.is_none() && ports.is_none()) {
         let title = if logs {
             "Logs de QEMU"
         } else {
@@ -899,11 +907,11 @@ fn details(
             || "Puertos TCP en escucha".to_owned(),
             |list| format!("Puertos TCP en escucha · {}", list.len()),
         );
-        panel(&mut out, 0, 2, w, body_height, &title, Color::DarkBlue)?;
+        let (panel_rows, gap) = port_panel_layout(body_height);
         let network = machine.map(|m| m.network());
         let list = listeners.map(Vec::as_slice).unwrap_or_default();
         let selected = offset.min(list.len().saturating_sub(1));
-        let visible = (rows / 3).max(1);
+        let visible = (usize::from(panel_rows[0]) / 2).max(1);
         let first = (selected + 1).saturating_sub(visible);
         let mut lines = Vec::new();
         if list.is_empty() {
@@ -916,10 +924,12 @@ fn details(
             };
             lines.push((Color::Grey, message.into()));
         } else {
-            lines.push((
-                Color::Grey,
-                "  PUERTO   SERVICIO   DIRECCIÓN DE ESCUCHA".into(),
-            ));
+            if panel_rows[0] >= 4 {
+                lines.push((
+                    Color::Grey,
+                    "  PUERTO   SERVICIO   DIRECCIÓN DE ESCUCHA".into(),
+                ));
+            }
             for (index, port) in list.iter().enumerate().skip(first).take(visible) {
                 let service = match port {
                     22 => "SSH",
@@ -984,31 +994,64 @@ fn details(
                 lines.push((Color::Grey, "Sin datos del proceso".into()));
             }
         }
-        lines.push((Color::DarkCyan, "Acceso desde el host · TCP".into()));
-        match network.and_then(|n| n.nat_rules.as_ref()) {
-            Some(rules) if !rules.is_empty() => {
-                lines.extend(rules.iter().map(|s| (Color::White, s.clone())))
-            }
-            Some(_) => lines.push((Color::Grey, "NAT sin reenvíos configurados".into())),
-            None => lines.push((Color::Grey, "Sin información de reenvíos NAT".into())),
-        }
-        lines.push((Color::DarkCyan, "Cambios recientes".into()));
-        if let Some(n) = network.filter(|n| !n.events.is_empty()) {
-            lines.extend(n.events.iter().map(|s| (Color::White, s.clone())));
+        let mut nat_lines = Vec::new();
+        let saved_rules = if machine.is_none() {
+            vm::read_config(&path.with_extension("json"))
+                .ok()
+                .filter(vm::uses_nat)
+                .and_then(|cfg| vm::nat_rules(&cfg).ok())
+                .map(|rules| rules.iter().map(ToString::to_string).collect::<Vec<_>>())
         } else {
-            lines.push((Color::Grey, "Sin cambios registrados".into()));
+            None
+        };
+        match network
+            .and_then(|n| n.nat_rules.as_ref())
+            .or(saved_rules.as_ref())
+        {
+            Some(rules) if !rules.is_empty() => {
+                nat_lines.extend(rules.iter().map(|s| (Color::White, s.clone())));
+            }
+            Some(_) => nat_lines.push((Color::Grey, "Sin reenvíos configurados".into())),
+            None => nat_lines.push((Color::Grey, "Sin información de reenvíos NAT".into())),
         }
-        let lines: Vec<_> = lines
-            .into_iter()
-            .flat_map(|(color, text)| {
-                wrap_log(&text, w - 4)
-                    .into_iter()
-                    .map(move |line| (color, line))
-            })
-            .collect();
-        *port_scroll = (*port_scroll).min(lines.len().saturating_sub(rows));
-        for (i, (color, line)) in lines.iter().skip(*port_scroll).take(rows).enumerate() {
-            label(&mut out, 2, 3 + i as u16, w - 4, line, *color)?;
+
+        let events = match network.filter(|n| !n.events.is_empty()) {
+            Some(n) => n.events.iter().map(|s| (Color::White, s.clone())).collect(),
+            None => vec![(Color::Grey, "Sin cambios registrados".into())],
+        };
+        let sections = [
+            (title.as_str(), lines),
+            ("Reenvíos NAT · TCP", nat_lines),
+            ("Cambios recientes", events),
+        ]
+        .map(|(title, lines)| {
+            let wrapped: Vec<_> = lines
+                .into_iter()
+                .flat_map(|(color, text)| {
+                    wrap_log(&text, w - 4)
+                        .into_iter()
+                        .map(move |line| (color, line))
+                })
+                .collect();
+            (title, wrapped)
+        });
+        let max_scroll = sections
+            .iter()
+            .zip(panel_rows)
+            .map(|((_, lines), rows)| lines.len().saturating_sub(usize::from(rows)))
+            .max()
+            .unwrap_or_default();
+        *port_scroll = (*port_scroll).min(max_scroll);
+
+        let mut y = 2;
+        for ((title, lines), rows) in sections.iter().zip(panel_rows) {
+            let rows_usize = usize::from(rows);
+            let start = (*port_scroll).min(lines.len().saturating_sub(rows_usize));
+            panel(&mut out, 0, y, w, rows + 2, title, Color::DarkBlue)?;
+            for (i, (color, line)) in lines.iter().skip(start).take(rows_usize).enumerate() {
+                label(&mut out, 2, y + 1 + i as u16, w - 4, line, *color)?;
+            }
+            y += rows + 2 + gap;
         }
     } else if let Some(m) = machine {
         draw_charts(&mut out, m, w, h)?;
@@ -1051,7 +1094,7 @@ fn details(
         if logs {
             "↑ ↓ desplazar   Esc volver"
         } else if ports.is_some() {
-            "↑↓ puerto   RePág/AvPág desplazar   ←→ acciones   Esc volver"
+            "n editor NAT   ↑↓ puerto   RePág/AvPág desplazar   Esc volver"
         } else {
             "← → Tab seleccionar   Enter activar   l logs   Esc volver"
         },
@@ -1194,14 +1237,15 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         port_scroll = 0;
                         continue;
                     }
-                    KeyCode::PageDown if ports.is_some() => {
-                        port_scroll += usize::from(terminal::size()?.1.saturating_sub(11).max(1));
-                        continue;
-                    }
-                    KeyCode::PageUp if ports.is_some() => {
-                        port_scroll = port_scroll.saturating_sub(usize::from(
-                            terminal::size()?.1.saturating_sub(11).max(1),
-                        ));
+                    KeyCode::Char('n') if ports.is_some() => break "nat",
+                    KeyCode::PageDown | KeyCode::PageUp if ports.is_some() => {
+                        let (rows, _) = port_panel_layout(terminal::size()?.1.saturating_sub(8));
+                        let step = usize::from(rows[1]);
+                        port_scroll = if key.code == KeyCode::PageDown {
+                            port_scroll.saturating_add(step)
+                        } else {
+                            port_scroll.saturating_sub(step)
+                        };
                         continue;
                     }
                     KeyCode::Down if ports.is_some() => {
@@ -1277,6 +1321,14 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             }
         };
         let result = (|| -> Result<()> {
+            if action == "nat" {
+                if edit_nat(&disks[selected])? {
+                    status = "Reenvíos NAT guardados. Se aplicarán en el próximo arranque.".into();
+                } else {
+                    status.clear();
+                }
+                return Ok(());
+            }
             if action == "refresh" {
                 return Ok(());
             }
@@ -1393,10 +1445,372 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 launch_error_summary(&error).into()
             }
             Err(e) => e.to_string(),
+            Ok(()) if action == "nat" => status,
             Ok(()) if action == "shutdown" => "Apagado solicitado al invitado".into(),
             Ok(()) => String::new(),
         };
     }
+}
+
+fn nat_fields(rule: Option<&vm::NatRule>) -> [String; 2] {
+    match rule {
+        Some(rule) => [rule.host.to_string(), rule.guest_port.to_string()],
+        None => ["127.0.0.1:".into(), String::new()],
+    }
+}
+
+fn edit_nat(path: &Path) -> Result<bool> {
+    if runtime::disk_locked(path)? {
+        return Err("Apaga la VM antes de editar sus reenvíos NAT.".into());
+    }
+    let original = vm::read_config(&path.with_extension("json"))?;
+    if !vm::uses_nat(&original) {
+        return Err("Selecciona NAT como tipo de conexión para editar los reenvíos.".into());
+    }
+    let mut rules = vm::nat_rules(&original)?;
+    let initial_rules = serde_json::to_value(&rules)?;
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut selected = 0usize;
+    let mut editing = None;
+    let mut focus = 0;
+    let mut fields = nat_fields(None);
+    let mut cursor = fields[0].len();
+    let mut message = "";
+
+    loop {
+        let (w, h) = terminal::size()?;
+        let fits = w >= 44 && h >= 16;
+        let list_rows = usize::from(h.saturating_sub(14));
+        let draft_changed = fields != nat_fields(editing.and_then(|index| rules.get(index)));
+        let mut out = io::stdout().lock();
+        queue!(out, Hide, Clear(ClearType::All))?;
+        if fits {
+            label(
+                &mut out,
+                0,
+                0,
+                w,
+                &format!("KEMU  ◆  Reenvíos NAT TCP · {name}"),
+                Color::Cyan,
+            )?;
+            panel(
+                &mut out,
+                0,
+                2,
+                w,
+                5,
+                if editing.is_some() {
+                    "Editar regla"
+                } else {
+                    "Nueva regla"
+                },
+                Color::DarkBlue,
+            )?;
+            for (i, (title, value)) in ["IPv4:puerto host", "Puerto invitado"]
+                .into_iter()
+                .zip(&fields)
+                .enumerate()
+            {
+                let marker = if focus == i { "›" } else { " " };
+                label(
+                    &mut out,
+                    2,
+                    3 + i as u16,
+                    w - 4,
+                    &format!("{marker} {title:<17} {value}"),
+                    if focus == i {
+                        Color::Yellow
+                    } else {
+                        Color::White
+                    },
+                )?;
+            }
+            let action = if editing.is_some() {
+                "Actualizar regla"
+            } else {
+                "Agregar regla"
+            };
+            label(
+                &mut out,
+                4,
+                5,
+                w - 6,
+                &format!("[ {action} ]"),
+                if focus == 2 {
+                    Color::Yellow
+                } else {
+                    Color::Cyan
+                },
+            )?;
+            panel(
+                &mut out,
+                0,
+                8,
+                w,
+                h - 12,
+                &format!("Reglas agregadas ({})", rules.len()),
+                if focus == 3 {
+                    Color::Cyan
+                } else {
+                    Color::DarkBlue
+                },
+            )?;
+            if rules.is_empty() {
+                label(&mut out, 2, 9, w - 4, "Sin reglas", Color::Grey)?;
+            }
+            let first = (selected + 1).saturating_sub(list_rows);
+            for (i, rule) in rules.iter().enumerate().skip(first).take(list_rows) {
+                let marker = if editing == Some(i) {
+                    "*"
+                } else if focus == 3 && selected == i {
+                    "›"
+                } else {
+                    " "
+                };
+                label(
+                    &mut out,
+                    2,
+                    9 + (i - first) as u16,
+                    w - 4,
+                    &format!("{marker} {} → TCP {}", rule.host, rule.guest_port),
+                    if focus == 3 && selected == i {
+                        Color::Yellow
+                    } else {
+                        Color::White
+                    },
+                )?;
+            }
+            label(
+                &mut out,
+                0,
+                h - 3,
+                w,
+                if message.is_empty() {
+                    "Las reglas se aplican en el próximo arranque."
+                } else {
+                    message
+                },
+                if message.is_empty() {
+                    Color::Grey
+                } else {
+                    Color::Yellow
+                },
+            )?;
+            label(
+                &mut out,
+                0,
+                h - 2,
+                w,
+                if focus == 3 {
+                    "↑↓ elegir · Enter editar · Supr quitar"
+                } else {
+                    "Enter avanzar/aplicar · Ctrl+U limpiar campo"
+                },
+                Color::Cyan,
+            )?;
+            label(
+                &mut out,
+                0,
+                h - 1,
+                w,
+                if draft_changed || editing.is_some() {
+                    "Tab cambiar · F2 guardar · Esc cancelar regla"
+                } else {
+                    "Tab cambiar · F2 guardar · Esc descartar"
+                },
+                Color::Cyan,
+            )?;
+            if focus < 2 {
+                queue!(out, MoveTo(22 + cursor as u16, 3 + focus as u16), Show)?;
+            }
+        } else {
+            label(
+                &mut out,
+                0,
+                0,
+                w,
+                "Amplía la terminal · Esc cancelar",
+                Color::Yellow,
+            )?;
+        }
+        out.flush()?;
+        drop(out);
+
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('c') {
+            return Ok(false);
+        }
+        if key.code == KeyCode::Esc {
+            if draft_changed || editing.is_some() {
+                editing = None;
+                fields = nat_fields(None);
+                focus = 0;
+                cursor = fields[0].len();
+                message = "Edición de regla cancelada.";
+                continue;
+            }
+            return Ok(false);
+        }
+        if !fits {
+            continue;
+        }
+        message = "";
+        match key.code {
+            KeyCode::F(2) => {
+                if draft_changed {
+                    message = "Aplica primero la regla del formulario.";
+                    continue;
+                }
+                let updated_rules = serde_json::to_value(&rules)?;
+                if updated_rules == initial_rules {
+                    return Ok(false);
+                }
+                if let Some(error) = rules.iter().enumerate().find_map(|(index, rule)| {
+                    if rule.guest_port == 0 {
+                        return Some("El puerto invitado debe estar entre 1 y 65535.");
+                    }
+                    nat_host_error(&rules, index, rule.host)
+                }) {
+                    message = error;
+                    continue;
+                }
+                let mut updated = original.clone();
+                updated["reenvios_tcp"] = updated_rules;
+                vm::save_config_edit(path, &original, &updated)?;
+                return Ok(true);
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                focus = (focus + if key.code == KeyCode::Tab { 1 } else { 3 }) % 4;
+                cursor = fields.get(focus).map_or(0, String::len);
+            }
+            KeyCode::Up if focus == 3 => selected = selected.saturating_sub(1),
+            KeyCode::Down if focus == 3 => {
+                selected = (selected + 1).min(rules.len().saturating_sub(1))
+            }
+            KeyCode::Enter | KeyCode::Delete if focus == 3 && selected < rules.len() => {
+                if draft_changed {
+                    message = "Aplica o cancela la regla del formulario primero.";
+                    continue;
+                }
+                if key.code == KeyCode::Delete {
+                    rules.remove(selected);
+                    selected = selected.min(rules.len().saturating_sub(1));
+                    editing = None;
+                    fields = nat_fields(None);
+                    message = "Regla quitada. F2 guarda los cambios.";
+                } else {
+                    editing = Some(selected);
+                    fields = nat_fields(rules.get(selected));
+                    focus = 0;
+                    cursor = fields[0].len();
+                }
+            }
+            KeyCode::Enter if focus == 0 => {
+                focus = 1;
+                cursor = fields[1].len();
+            }
+            KeyCode::Enter if focus < 3 => {
+                let index = editing.unwrap_or(rules.len());
+                match parse_nat_rule(&fields, &rules, index) {
+                    Ok(rule) => {
+                        if let Some(current) = rules.get_mut(index) {
+                            *current = rule;
+                        } else {
+                            rules.push(rule);
+                        }
+                        selected = index;
+                        editing = None;
+                        fields = nat_fields(None);
+                        focus = 0;
+                        cursor = fields[0].len();
+                        message = "Regla aplicada. F2 guarda los cambios.";
+                    }
+                    Err((field, error)) => {
+                        focus = field;
+                        cursor = fields[field].len();
+                        message = error;
+                    }
+                }
+            }
+            _ if focus < 2 => {
+                let value = &mut fields[focus];
+                match key.code {
+                    KeyCode::Left => cursor = cursor.saturating_sub(1),
+                    KeyCode::Right => cursor = (cursor + 1).min(value.len()),
+                    KeyCode::Home => cursor = 0,
+                    KeyCode::End => cursor = value.len(),
+                    KeyCode::Backspace if cursor > 0 => {
+                        cursor -= 1;
+                        value.remove(cursor);
+                    }
+                    KeyCode::Delete if cursor < value.len() => {
+                        value.remove(cursor);
+                    }
+                    KeyCode::Char('u') if control => {
+                        value.clear();
+                        cursor = 0;
+                    }
+                    KeyCode::Char(c)
+                        if !control
+                            && (c.is_ascii_digit() || focus == 0 && matches!(c, '.' | ':'))
+                            && value.len() < if focus == 0 { 21 } else { 5 } =>
+                    {
+                        value.insert(cursor, c);
+                        cursor += 1;
+                    }
+                    _ => (),
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+fn parse_nat_rule(
+    fields: &[String; 2],
+    rules: &[vm::NatRule],
+    index: usize,
+) -> std::result::Result<vm::NatRule, (usize, &'static str)> {
+    let host = fields[0]
+        .parse()
+        .map_err(|_| (0, "Usa una IPv4 y un puerto entre 1 y 65535."))?;
+    if let Some(error) = nat_host_error(rules, index, host) {
+        return Err((0, error));
+    }
+    let guest_port = fields[1]
+        .parse::<std::num::NonZeroU16>()
+        .map_err(|_| (1, "El puerto invitado debe estar entre 1 y 65535."))?;
+    Ok(vm::NatRule {
+        host,
+        guest_port: guest_port.get(),
+    })
+}
+
+fn nat_host_error(
+    rules: &[vm::NatRule],
+    index: usize,
+    host: std::net::SocketAddrV4,
+) -> Option<&'static str> {
+    if host.port() == 0 {
+        return Some("El puerto del host debe estar entre 1 y 65535.");
+    }
+    rules
+        .iter()
+        .enumerate()
+        .any(|(i, rule)| {
+            i != index
+                && rule.host.port() == host.port()
+                && (rule.host.ip() == host.ip()
+                    || rule.host.ip().is_unspecified()
+                    || host.ip().is_unspecified())
+        })
+        .then_some("El puerto del host se superpone con otra regla NAT de esta VM.")
 }
 
 fn entries(dir: &Path, kind: ImageKind) -> io::Result<Vec<(bool, PathBuf)>> {
@@ -1853,20 +2267,28 @@ pub(super) fn creation_form(
     let mut replace = true;
     let mut error = "";
     loop {
-        let fields: Vec<_> = (0..names.len())
-            .filter(|i| {
-                (*i != 5 || values[4] == "Bridge")
-                    && (*i != 6 || !import)
-                    && (*i < 7 || values[1] == "Windows")
-                    && (*i != 8 || values[7] != "BIOS")
-                    && (*i != 9 || cfg!(target_os = "linux"))
+        let locked = |i| match i {
+            8 if values[7] == "BIOS" => Some("requiere UEFI"),
+            9 if !cfg!(target_os = "linux") => Some("requiere Linux"),
+            _ => None,
+        };
+        let displayed: Vec<_> = (0..names.len())
+            .filter(|&i| {
+                (i != 5 || values[4] == "Bridge")
+                    && (i != 6 || !import)
+                    && (!import || i < 7 || (values[1] == "Windows" && locked(i).is_none()))
             })
+            .collect();
+        let fields: Vec<_> = displayed
+            .iter()
+            .copied()
+            .filter(|&i| locked(i).is_none())
             .collect();
         let field = fields.get(focus).copied();
         let (w, h) = terminal::size()?;
         let mut out = io::stdout().lock();
         queue!(out, Hide, Clear(ClearType::All))?;
-        let min_height = (fields.len() as u16 + 11).max(18);
+        let min_height = (displayed.len() as u16 + 11).max(18);
         if w >= 38 && h >= min_height {
             let guest = guest::OPTIONS
                 .iter()
@@ -1918,15 +2340,18 @@ pub(super) fn creation_form(
                 0,
                 6,
                 w,
-                fields.len() as u16 + 2,
+                displayed.len() as u16 + 2,
                 "\u{f013} Configuración",
                 Color::DarkBlue,
             )?;
             let label_width = 16 + usize::from((w - 38).min(3));
-            for (row, &i) in fields.iter().enumerate() {
-                let active = focus == row;
+            for (row, &i) in displayed.iter().enumerate() {
+                let active = field == Some(i);
+                let reason = locked(i);
                 let prefix = if active { "›" } else { " " };
-                let suffix = if i == 1 || i == 4 || i >= 7 {
+                let suffix = if reason.is_some() {
+                    ""
+                } else if i == 1 || i == 4 || i >= 7 {
                     "  ‹ ›"
                 } else if active && i != 2 {
                     "▏"
@@ -1937,6 +2362,8 @@ pub(super) fn creation_form(
                     format!("{} {}", guest.icon, guest.name)
                 } else if i == 2 {
                     format!("{} ‹{ram_unit}B›", values[i])
+                } else if let Some(reason) = reason {
+                    format!("No · {reason}")
                 } else {
                     values[i].clone()
                 };
@@ -1950,7 +2377,13 @@ pub(super) fn creation_form(
                         setting_icon(names[i]),
                         names[i]
                     ),
-                    if active { Color::Yellow } else { Color::White },
+                    if active {
+                        Color::Yellow
+                    } else if reason.is_some() {
+                        Color::DarkGrey
+                    } else {
+                        Color::White
+                    },
                 )?;
             }
             label(
@@ -2050,7 +2483,7 @@ pub(super) fn creation_form(
                     .find(|g| g.name == values[1])
                     .unwrap()
                     .save(&mut config);
-                if values[1] == "Windows" {
+                if !import || values[1] == "Windows" {
                     config["hardware"] = serde_json::json!({"uefi":values[7]!="BIOS","secure_boot":values[7]!="BIOS" && values[8]=="Sí","tpm2":values[9]=="Sí"});
                 }
                 if values[4] == "Bridge" {
@@ -2081,8 +2514,9 @@ pub(super) fn creation_form(
                 } else {
                     choices.len() - 1
                 };
+                let was_windows = values[1] == "Windows";
                 values[i] = choices[(current + delta) % choices.len()].into();
-                if i == 1 {
+                if i == 1 && was_windows != (values[1] == "Windows") {
                     windows_defaults(&mut values);
                     if !import && values[1] == "Windows" {
                         if values[2] == "2" && ram_unit == 'G' {

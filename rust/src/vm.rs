@@ -108,6 +108,50 @@ fn save(path: &Path, cfg: &Value, new: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct NatRule {
+    pub host: std::net::SocketAddrV4,
+    pub guest_port: u16,
+}
+
+impl std::fmt::Display for NatRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} → invitado TCP {}", self.host, self.guest_port)
+    }
+}
+
+pub(super) fn nat_rules(cfg: &Value) -> Result<Vec<NatRule>> {
+    Ok(cfg
+        .get("reenvios_tcp")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(super) fn uses_nat(cfg: &Value) -> bool {
+    let net = cfg["tipo_conexion"].as_str().unwrap_or("NAT");
+    !net.contains("Ninguna") && !net.contains("Bridge")
+}
+
+pub(super) fn read_config(meta: &Path) -> Result<Value> {
+    let cfg: Value = serde_json::from_reader(
+        fs::File::open(meta).map_err(|e| format!("{}: {e}", meta.display()))?,
+    )?;
+    if !cfg.is_object() {
+        return Err("Configuración inválida".into());
+    }
+    Ok(cfg)
+}
+
+pub(super) fn save_config_edit(path: &Path, original: &Value, updated: &Value) -> Result<()> {
+    let _lock = runtime::lock_disk(path)?;
+    let meta = path.with_extension("json");
+    if read_config(&meta)? != *original {
+        return Err("La configuración cambió durante la edición. Abre el editor de nuevo.".into());
+    }
+    save(&meta, updated, false)
+}
+
 // Bare numbers from the Rust wizard represent GiB. Python required a suffix.
 pub(super) fn normalize_ram(input: &str) -> Option<String> {
     let input = input.trim();
@@ -256,18 +300,8 @@ fn start(
                 cfg["nombre_bridge"].as_str().unwrap_or("br0")
             )
         } else {
-            #[derive(serde::Deserialize)]
-            struct Forward {
-                host: std::net::SocketAddrV4,
-                guest_port: u16,
-            }
-            let rules: Vec<Forward> = cfg
-                .get("reenvios_tcp")
-                .map(|value| serde_json::from_value(value.clone()))
-                .transpose()?
-                .unwrap_or_default();
             let mut backend = String::from("user");
-            for rule in rules {
+            for rule in nat_rules(cfg)? {
                 if rule.host.port() == 0 || rule.guest_port == 0 {
                     return Err("El puerto de reenvío debe ser mayor que cero".into());
                 }
@@ -397,12 +431,7 @@ pub(super) fn dispatch(
     if cmd != "edit" {
         println!("{}", path.display());
     }
-    let mut cfg: Value = serde_json::from_reader(
-        fs::File::open(&meta).map_err(|e| format!("{}: {e}", meta.display()))?,
-    )?;
-    if !cfg.is_object() {
-        return Err("Configuración inválida".into());
-    }
+    let mut cfg = read_config(&meta)?;
     match cmd {
         "show" => println!("{}", serde_json::to_string_pretty(&cfg)?),
         "edit" => {
@@ -410,15 +439,7 @@ pub(super) fn dispatch(
                 return Err("Apaga la VM antes de editar su configuración.".into());
             }
             if let Some(updated) = tui::edit_form(&path, &cfg)? {
-                let _lock = runtime::lock_disk(&path)?;
-                let current: Value = serde_json::from_reader(fs::File::open(&meta)?)?;
-                if current != cfg {
-                    return Err(
-                        "La configuración cambió durante la edición. Abre el editor de nuevo."
-                            .into(),
-                    );
-                }
-                save(&meta, &updated, false)?;
+                save_config_edit(&path, &cfg, &updated)?;
             }
         }
         "start" => start(&path, &mut cfg, iso, sessions)?,

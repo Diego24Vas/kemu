@@ -4,6 +4,7 @@ use std::{error::Error, fs, process::Command};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const REPO: &str = "Diego24Vas/kemu";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const RELEASES: &str = "https://github.com/Diego24Vas/kemu/releases";
 
 #[derive(Deserialize)]
 struct Release {
@@ -76,6 +77,14 @@ fn github_api(path: &str) -> Result<Option<Vec<u8>>> {
     match status {
         b"200" => Ok(Some(body.to_vec())),
         b"404" => Ok(None),
+        b"429" => Err("GitHub limitó temporalmente las consultas. Vuelve a ejecutar kemu update más tarde.".into()),
+        b"403" if serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| value["message"].as_str().map(str::to_ascii_lowercase))
+            .is_some_and(|message| message.contains("rate limit")) =>
+        {
+            Err("Se alcanzó el límite temporal de consultas a GitHub. Vuelve a ejecutar kemu update más tarde.".into())
+        }
         _ => Err(format!(
             "GitHub respondió con HTTP {}",
             String::from_utf8_lossy(status)
@@ -84,20 +93,66 @@ fn github_api(path: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn latest_public_tag() -> Result<Option<String>> {
+    // The public release redirect doesn't consume the REST API quota.
+    let output = curl("8")
+        .args([
+            "--head",
+            "--output",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "--write-out",
+            "%{http_code} %{url_effective}",
+        ])
+        .arg(format!("{RELEASES}/latest"))
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "No se pudo consultar la página de versiones de GitHub. {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    let response = std::str::from_utf8(&output.stdout)?;
+    let (status, url) = response
+        .split_once(' ')
+        .ok_or("Respuesta incompleta de GitHub")?;
+    if status == "404" || status == "200" && url == RELEASES {
+        return Ok(None);
+    }
+    if status != "200" {
+        return Err(format!("La página de versiones de GitHub respondió con HTTP {status}").into());
+    }
+    Ok(url
+        .strip_prefix(&format!("{RELEASES}/tag/"))
+        .map(str::to_owned))
+}
+
 pub fn available() -> Result<Option<Update>> {
     let filename = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "kemu-linux-x86_64",
         ("windows", "x86_64") => "kemu-windows-x86_64.exe",
         _ => return Err("La actualización automática requiere Linux o Windows x86-64.".into()),
     };
-    let Some(body) = github_api("releases/latest")? else {
+    let Some(public_tag) = latest_public_tag()? else {
         return Ok(None);
     };
-    let release: Release = serde_json::from_slice(&body)?;
-    let Some(candidate) = release.tag_name.strip_prefix('v').and_then(version) else {
+    let Some(candidate) = public_tag.strip_prefix('v').and_then(version) else {
         return Ok(None);
     };
     if candidate <= version(CURRENT).ok_or("Versión instalada inválida")? {
+        return Ok(None);
+    }
+    // Construct the tag from its numeric components before using it in URLs.
+    let (major, minor, patch) = candidate;
+    let tag = format!("v{major}.{minor}.{patch}");
+    if tag != public_tag {
+        return Ok(None);
+    }
+    let Some(body) = github_api(&format!("releases/tags/{tag}"))? else {
+        return Ok(None);
+    };
+    let release: Release = serde_json::from_slice(&body)?;
+    if release.tag_name != tag {
         return Ok(None);
     }
     let Some(digest) = release
@@ -111,12 +166,6 @@ pub fn available() -> Result<Option<Update>> {
         return Ok(None);
     };
 
-    // Construct the tag from its numeric components before using it in URLs.
-    let (major, minor, patch) = candidate;
-    let tag = format!("v{major}.{minor}.{patch}");
-    if tag != release.tag_name {
-        return Ok(None);
-    }
     let Some(comparison) = github_api(&format!("compare/{tag}...main?per_page=1"))? else {
         return Ok(None);
     };

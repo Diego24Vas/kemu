@@ -1,127 +1,104 @@
 # Kemu
 
-Kemu es una interfaz de terminal para **crear, ejecutar y administrar máquinas virtuales con QEMU**. Está escrita en Rust y reúne en una sola pantalla el inventario de máquinas, los controles de encendido y los datos que necesitas para saber qué está ocurriendo en cada VM.
+**Kemu es una aplicación de terminal para crear, ejecutar y administrar máquinas virtuales con QEMU.** Puedes instalar un sistema desde una ISO o importar un disco QCOW2. Las máquinas siguen en ejecución cuando cierras Kemu y puedes retomar el control al volver a abrirlo.
 
-Puedes empezar con una ISO de instalación o importar un disco QCOW2 existente. Una vez iniciada la máquina, puedes cerrar Kemu y volver a abrirlo más tarde para retomar el control de la sesión.
+[![Estado de las pruebas de Kemu](https://github.com/Diego24Vas/kemu/actions/workflows/rust.yml/badge.svg?branch=migracion-rust)](https://github.com/Diego24Vas/kemu/actions/workflows/rust.yml?query=branch%3Amigracion-rust)
+[![Licencia GPLv3](https://img.shields.io/badge/licencia-GPLv3-blue)](LICENSE)
 
-## Qué puedes hacer con Kemu
+[Funciones](#funciones) · [Instalación](#instalacion) · [Primer uso](#primer-uso) · [Referencia rápida](#referencia)
 
-| Función | Qué puedes hacer |
+<a id="funciones"></a>
+
+## 🧰 Funciones
+
+| Área | Qué puedes hacer |
 | --- | --- |
-| Crear e importar máquinas | Instalar desde una ISO con opciones de firmware, Secure Boot y TPM 2.0 según el host, o importar un disco QCOW2. |
-| Configurar una VM | Ajustar RAM, vCPU y red. El editor muestra los valores anteriores y los nuevos antes de guardar. |
-| Controlar su ejecución | Iniciar, pausar, reanudar, reiniciar o solicitar el apagado al sistema invitado. |
-| Monitorizar recursos | Consultar gráficas en vivo de CPU, RAM, tráfico de red y lectura y escritura de disco. |
-| Inspeccionar la red | Consultar direcciones IP, puertos TCP en escucha, reenvíos NAT y cambios recientes en recuadros separados. |
-| Editar reenvíos NAT | Agregar, editar y quitar reglas TCP y UDP desde la vista Puertos y revisar la lista antes de guardar. |
-| Gestionar snapshots | Crear, restaurar y eliminar snapshots de disco con nombre desde su propia pestaña. El recuadro de Hardware muestra los más recientes con su fecha y hora local. |
-| Copias y clones | Exportar, verificar, restaurar o clonar en segundo plano. Pulsa **v** para verificar una copia y **t** para consultar el resultado. |
-| Organizar volúmenes | Registrar carpetas con alias y reunir sus VMs en el inventario. |
-| Diagnóstico e historial | **o** comprueba los requisitos de arranque. En los detalles, **h** muestra los últimos 64 eventos. |
-| Revisar registros | Ver los mensajes de QEMU y consultar el registro de la última sesión después de apagar una VM. |
+| Máquinas y hardware | Crear una VM desde una ISO, importar un QCOW2 y ajustar RAM, vCPU y red. Configurar UEFI, Secure Boot y TPM 2.0 según el host. |
+| Control y monitorización | Encender, pausar, reanudar, reiniciar y apagar. Consultar CPU y RAM del host junto a las gráficas de recursos, tráfico y disco de la VM. |
+| Red | Ver IPv4, IPv6 y MAC, consultar puertos TCP en escucha y configurar reenvíos NAT para TCP y UDP. |
+| Discos y copias | Ampliar un disco, gestionar snapshots y clonar una VM. Exportar, verificar o restaurar copias en segundo plano mientras consultas el inventario. |
+| Inventario y diagnóstico | Agrupar máquinas de varios volúmenes con alias, comprobar los requisitos de arranque y consultar los registros de QEMU y los últimos 64 eventos de cada VM. |
 
-La inspección de puertos requiere **QEMU Guest Agent** en el sistema invitado y un host Unix. Cuando el invitado proporciona esos datos, Kemu también muestra el proceso, el PID y el usuario asociados al puerto. [Guía técnica de Kemu](rust/README.md)
+<a id="instalacion"></a>
 
-## Instalación
+## 📦 Instalación
 
-Necesitas Rust estable con Cargo, además de `qemu-system-x86_64` y `qemu-img` en el `PATH`. Kemu puede usar KVM en Linux y Windows Hypervisor Platform en Windows cuando están disponibles.
+Abre una terminal en la raíz del repositorio y elige tu sistema.
 
-### Linux
-
-**Ubuntu y Debian**
-
-```sh
-sudo apt update
-sudo apt install build-essential ca-certificates curl fontconfig qemu-system-x86 qemu-system-gui qemu-utils
-```
-
-**Fedora**
-
-```sh
-sudo dnf install gcc ca-certificates curl fontconfig qemu-system-x86 qemu-ui-gtk qemu-img
-```
-
-**Arch Linux**
-
-```sh
-sudo pacman -Syu --needed base-devel ca-certificates curl fontconfig qemu-desktop
-```
-
-Si todavía necesitas Rust y Cargo, instala la versión estable con `rustup`. Después, abre una nueva terminal. [Instrucciones oficiales de Rust](https://www.rust-lang.org/tools/install)
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-
-Desde la raíz del repositorio, ejecuta el instalador de Kemu.
+<details open>
+<summary><strong>🐧 Linux · Fedora, Ubuntu, Debian y Arch Linux</strong></summary>
 
 ```sh
 ./install.sh
 kemu
 ```
 
-Si tu shell no encuentra `kemu`, añade el directorio de binarios de Cargo al `PATH`. Normalmente es `~/.cargo/bin`.
+Para revisar los cambios antes de instalar, ejecuta `./install.sh --plan`. El script usa el gestor de paquetes de tu distribución para instalar QEMU con interfaz gráfica, utilidades de disco, OVMF, `swtpm` y `xorriso`. Prepara Rust si hace falta, verifica la descarga de la fuente con SHA-256 y compila Kemu para tu usuario. Solo la instalación de paquetes del sistema requiere `sudo`. [Ver instalador de Linux](install.sh)
 
-### Windows
+</details>
 
-1. Instala Rust estable con `rustup-init.exe` y las herramientas de compilación de Visual Studio con el componente **Desarrollo de escritorio con C++**. [Instrucciones oficiales de Rust](https://www.rust-lang.org/tools/install)
-2. Descarga e instala QEMU para Windows de 64 bits. Añade al `PATH` del usuario la carpeta que contiene `qemu-system-x86_64.exe` y `qemu-img.exe`. [Descargas de QEMU](https://www.qemu.org/download/#windows)
-3. Abre una nueva ventana de PowerShell y ejecuta desde la raíz del repositorio.
+<details>
+<summary><strong>🪟 Windows · PowerShell</strong></summary>
 
 ```powershell
-cargo install --path rust --locked
+.\install.ps1
 kemu
 ```
 
-### Comprobar las dependencias
+Para revisar el plan, ejecuta `.\install.ps1 -Plan`. El script usa WinGet para instalar QEMU, Rust y las herramientas de C++ de Visual Studio cuando faltan. Si tu equipo necesita WinGet, instala o actualiza **App Installer** desde Microsoft Store. [Ver instalador de Windows](install.ps1)
 
-```sh
-cargo --version
-qemu-system-x86_64 --version
-qemu-img --version
-```
+</details>
 
-### UEFI y TPM 2.0 en Linux
+Después de instalar, ejecuta `kemu doctor` para comprobar QEMU y la aceleración disponible. Si la terminal aún no encuentra `kemu`, abre una nueva. En Linux también puedes usar la ruta que imprime el instalador.
 
-Si vas a activar **UEFI o Secure Boot**, instala el firmware OVMF. Si vas a usar **TPM 2.0**, instala `swtpm`. Puedes instalar ambos a la vez con el comando de tu distribución.
+<a id="primer-uso"></a>
 
-| Distribución | Comando |
+## 🚀 Primer uso
+
+1. Abre el inventario con `kemu`. Pulsa <kbd>i</kbd> para instalar desde una ISO o <kbd>a</kbd> para importar un QCOW2.
+2. Selecciona la VM con <kbd>↑</kbd> o <kbd>↓</kbd>. Pulsa <kbd>g</kbd> para encenderla y <kbd>Enter</kbd> para abrir sus detalles.
+3. En los detalles, usa <kbd>1</kbd> para Recursos, <kbd>2</kbd> para Puertos, <kbd>3</kbd> para Snapshots o <kbd>l</kbd> para los registros de QEMU.
+
+<a id="referencia"></a>
+
+## 📖 Referencia rápida
+
+<details>
+<summary><strong>Red y reenvíos NAT</strong></summary>
+
+Con la VM apagada, abre **Puertos**, pulsa <kbd>n</kbd> y guarda las reglas con <kbd>F2</kbd>. Los cambios se aplican al próximo arranque. Para consultar los puertos en escucha se necesita un host Unix y **QEMU Guest Agent** en el invitado. Cuando el agente proporciona esos datos, Kemu muestra también el proceso, el PID y el usuario.
+
+</details>
+
+<details>
+<summary><strong>Snapshots, copias y recuperación</strong></summary>
+
+Los snapshots de disco requieren una VM apagada con BIOS y TPM desactivado. Selecciona un snapshot con las flechas y recorre las acciones con <kbd>Tab</kbd>. Restaurar y eliminar requieren confirmación. Al restaurar, se descartan los cambios de disco posteriores al snapshot.
+
+Para verificar una copia completa, pulsa <kbd>v</kbd> en el inventario. Cuando termine, pulsa <kbd>t</kbd> para consultar la integridad, la disponibilidad del volumen de destino y los requisitos de arranque. [Guía de snapshots y copias](docs/guia.md#snapshots-de-disco)
+
+</details>
+
+<details>
+<summary><strong>Comandos de terminal</strong></summary>
+
+| Tarea | Comando |
 | --- | --- |
-| Ubuntu y Debian | `sudo apt install ovmf swtpm` |
-| Fedora | `sudo dnf install edk2-ovmf swtpm` |
-| Arch Linux | `sudo pacman -S --needed edk2-ovmf swtpm` |
+| Listar máquinas y consultar su estado | `kemu list` · `kemu status --json` |
+| Ver o editar la configuración | `kemu show mi-vm` · `kemu edit mi-vm` |
+| Diagnosticar el arranque | `kemu doctor mi-vm --json` |
+| Pausar, reanudar o solicitar el apagado | `kemu pause mi-vm` · `kemu resume mi-vm` · `kemu shutdown mi-vm` |
+| Consultar el historial o los registros | `kemu history mi-vm` · `kemu logs mi-vm` |
+| Verificar una copia para un volumen | `kemu verify /ruta/copia /ruta/volumen` |
+| Consultar todos los comandos | `kemu help` |
 
-### Iconos en la terminal
+</details>
 
-En Linux, el instalador detecta o instala una **Nerd Font** monoespaciada e indica qué familia seleccionar en el perfil de tu terminal. En Windows, instala **JetBrainsMono Nerd Font Mono** y selecciónala en **Windows Terminal → Configuración → Perfil → Apariencia → Tipo de letra**. Si usas SSH, configura la fuente en el equipo desde el que abres la terminal. [Descarga de Nerd Fonts](https://www.nerdfonts.com/font-downloads)
+<details>
+<summary><strong>Iconos y fuente de la terminal</strong></summary>
 
-## Primer uso
+En Linux, selecciona en tu terminal la familia Nerd Font que indica el instalador. En Windows, instala **JetBrainsMono Nerd Font Mono** y selecciónala en **Windows Terminal → Configuración → Perfil → Apariencia → Tipo de letra**. Si usas SSH, configura la fuente en el equipo desde el que abres la terminal. [Descargar Nerd Fonts](https://www.nerdfonts.com/font-downloads)
 
-1. Ejecuta `kemu` para abrir el inventario. Pulsa **i** para instalar desde una ISO o **a** para importar un QCOW2.
-2. Selecciona una máquina con **↑** y **↓**. Pulsa **g** para iniciarla o **Enter** para abrir sus detalles.
-3. En los detalles, pulsa **1** para ver Recursos, **2** para entrar a Puertos, **3** para abrir Snapshots o **l** para ver los registros de QEMU.
-4. Con la VM apagada, pulsa **n** en Puertos para editar las reglas NAT. Pulsa **F2** para guardarlas. Se aplicarán en el próximo arranque.
+</details>
 
-En **Snapshots**, usa ↑ y ↓ para seleccionar un snapshot. Recorre las acciones disponibles con ←, → o Tab y pulsa Enter para activar la acción resaltada. Restaurar y eliminar requieren confirmación. La gestión de snapshots de disco requiere una VM apagada con BIOS y TPM desactivado. Restaurar recupera el contenido del disco al momento del snapshot y descarta los cambios posteriores. [Guía de snapshots](rust/README.md#snapshots-de-disco)
-
-También puedes usar la línea de comandos:
-
-```sh
-kemu list
-kemu doctor
-kemu doctor mi-vm --json
-kemu verify /ruta/copia /ruta/volumen
-kemu history mi-vm
-kemu status --json
-kemu pause mi-vm
-kemu resume mi-vm
-kemu shutdown mi-vm
-kemu logs mi-vm
-kemu show mi-vm
-kemu edit mi-vm
-kemu help
-```
-
-## Licencia
-
-[GNU General Public License, versión 3](LICENSE)
+[Guía técnica completa](docs/guia.md) · [Licencia GNU GPLv3](LICENSE)

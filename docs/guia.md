@@ -1,6 +1,6 @@
-# Kemu en Rust
+# Guía técnica de Kemu
 
-Desde este directorio, instala el binario con `cargo install --path . --locked`.
+Desde la raíz del repositorio, instala el binario con `cargo install --path . --locked`.
 Instala QEMU para x86-64 y agrega al PATH su directorio de ejecutables
 (en Windows, el que contiene qemu-system-x86_64.exe y qemu-img.exe).
 

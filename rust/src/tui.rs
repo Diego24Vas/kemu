@@ -521,7 +521,11 @@ fn buttons(paused: Option<bool>) -> Vec<Button> {
             ("Forzar apagado", "quit"),
         ],
     };
-    items.extend([("Ver logs", "logs"), ("Volver", "back")]);
+    items.extend([
+        ("Diagnóstico", "doctor"),
+        ("Ver logs", "logs"),
+        ("Volver", "back"),
+    ]);
     items
 }
 
@@ -1647,7 +1651,8 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                                 let forward = matches!(key.code, KeyCode::Tab | KeyCode::Right);
                                 selection.button = (1..=enabled.len())
                                     .map(|step| {
-                                        let offset = if forward { step } else { enabled.len() - step };
+                                        let offset =
+                                            if forward { step } else { enabled.len() - step };
                                         (current + offset) % enabled.len()
                                     })
                                     .find(|&i| enabled[i])
@@ -1785,6 +1790,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 "add" => "Importar QCOW2",
                 "locations" => "Ubicaciones",
                 "edit" => "Editar VM",
+                "doctor" => "Diagnóstico de arranque",
                 "delete" => "Eliminar VM",
                 "reset" => "Reiniciar VM",
                 "quit" => "Forzar apagado",
@@ -1843,6 +1849,22 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 return Ok(());
             }
             match action {
+                "doctor" => {
+                    let result = vm::dispatch(
+                        action,
+                        disks.get(selected).cloned(),
+                        None,
+                        home,
+                        config,
+                        p,
+                        None,
+                    );
+                    if let Err(error) = &result {
+                        println!("{error}");
+                    }
+                    Select::new("Diagnóstico", vec!["Volver"]).prompt_skippable()?;
+                    result
+                }
                 "locations" => configure_locations(home, config, p),
                 "install" | "add" => {
                     vm::dispatch(action, image, None, home, config, p, Some(&mut sessions))

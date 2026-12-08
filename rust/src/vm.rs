@@ -350,6 +350,103 @@ pub(super) fn ram_display(ram: &str) -> String {
     }
 }
 
+fn accelerator_available(exe: &str, accel: &str) -> Result<bool> {
+    let caps = Command::new(exe).args(["-accel", "help"]).output()?;
+    Ok(String::from_utf8_lossy(&caps.stdout)
+        .lines()
+        .any(|l| l.trim() == accel)
+        && (cfg!(windows)
+            || fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm")
+                .is_ok()))
+}
+
+fn tool_version(name: &str) -> Result<()> {
+    let output = Command::new(name)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("Comprueba la instalación y el PATH de {name}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("{name} terminó con {}", output.status).into());
+    }
+    Ok(())
+}
+
+fn doctor(path: Option<&Path>) -> Result<()> {
+    let mut failed = false;
+    let mut check = |name: &str, result: Result<()>| match result {
+        Ok(()) => println!("[OK] {name}"),
+        Err(error) => {
+            failed = true;
+            println!("[ERROR] {name}: {error}");
+        }
+    };
+    for tool in ["qemu-system-x86_64", "qemu-img"] {
+        check(tool, tool_version(tool));
+    }
+    let accel = if cfg!(windows) { "whpx" } else { "kvm" };
+    match accelerator_available("qemu-system-x86_64", accel) {
+        Ok(true) => println!("[OK] Aceleración {accel}"),
+        Ok(false) => {
+            println!("[AVISO] Revisa el acceso a {accel}. Kemu puede ofrecer emulación lenta.")
+        }
+        Err(e) => check("Aceleración", Err(e)),
+    }
+    if let Some(path) = path {
+        let cfg = read_config(&path.with_extension("json"))?;
+        let hw = hardware_config(&cfg)?;
+        let running = runtime::disk_locked(path)?;
+        check(
+            "Disco QCOW2",
+            (|| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(!running)
+                    .open(path)?;
+                if read_disk_info(path, running)?["format"] != "qcow2" {
+                    return Err("Se requiere un disco QCOW2.".into());
+                }
+                Ok(())
+            })(),
+        );
+        if !running {
+            check(
+                "Medio de arranque",
+                boot_iso(path, &cfg, None).and_then(|iso| {
+                    if let Some(image) = iso {
+                        fs::File::open(image)?;
+                    }
+                    Ok(())
+                }),
+            );
+        } else {
+            println!("[AVISO] Apaga la VM para comprobar el medio de arranque.");
+        }
+        if hw.secure_boot && !hw.uefi {
+            check("Secure Boot", Err("Activa UEFI.".into()));
+        }
+        if hw.uefi {
+            check(
+                "Firmware UEFI",
+                hardware::check_firmware(
+                    &runtime::disk_state_dir(path)?.join("hardware"),
+                    hw.secure_boot,
+                )
+                .map_err(Into::into),
+            );
+        }
+        if hw.tpm2 {
+            check("TPM 2.0 (swtpm)", tool_version("swtpm"));
+        }
+    }
+    if failed {
+        return Err("El diagnóstico encontró errores.".into());
+    }
+    Ok(())
+}
+
 fn start(
     path: &Path,
     cfg: &mut Value,
@@ -369,16 +466,7 @@ fn start(
         .ok_or("RAM inválida en la configuración. Corrígela con kemu edit.")?;
     let exe = "qemu-system-x86_64";
     let accel = if cfg!(windows) { "whpx" } else { "kvm" };
-    let caps = Command::new(exe).args(["-accel", "help"]).output()?;
-    let available = String::from_utf8_lossy(&caps.stdout)
-        .lines()
-        .any(|l| l.trim() == accel)
-        && (cfg!(windows)
-            || fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/kvm")
-                .is_ok());
+    let available = accelerator_available(exe, accel)?;
     let selected = if available {
         accel
     } else if Confirm::new("Sin aceleración disponible. ¿Usar emulación lenta?")
@@ -534,13 +622,14 @@ pub(super) fn dispatch(
     match cmd {
         "help" | "--help" | "-h" => {
             println!(
-                "kemu install [ISO] | add [QCOW2] | start [VM] | list | show [VM] | edit [VM] | delete [VM] | help"
+                "kemu install [ISO] | add [QCOW2] | start [VM] | doctor [VM] | list | show [VM] | edit [VM] | delete [VM] | help"
             );
             println!("Reanudar una instalación: kemu start VM --iso RUTA");
             return Ok(());
         }
         "install" | "add" => return create(cmd, arg, home, config, p, sessions),
-        "list" | "show" | "start" | "edit" | "delete" => (),
+        "doctor" if arg.is_none() => return doctor(None),
+        "doctor" | "list" | "show" | "start" | "edit" | "delete" => (),
         _ => return Err(format!("Comando desconocido: {cmd}").into()),
     }
     let disks = inventory(home, p)?;
@@ -574,6 +663,9 @@ pub(super) fn dispatch(
         }
     };
     let meta = path.with_extension("json");
+    if cmd == "doctor" {
+        return doctor(Some(&path));
+    }
     if cmd == "delete" {
         let _lock = runtime::lock_disk(&path)?;
         if sessions.is_none() {

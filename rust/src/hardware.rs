@@ -63,6 +63,27 @@ fn firmware(secure: bool) -> io::Result<Value> {
     ))
 }
 
+pub fn check_firmware(dir: &Path, secure: bool) -> io::Result<()> {
+    let profile = if secure { "ovmf-secure" } else { "ovmf" };
+    let mapping = match fs::File::open(dir.join(format!("{profile}.json"))) {
+        Ok(file) => serde_json::from_reader(file)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => firmware(secure)?,
+        Err(e) => return Err(e),
+    };
+    for key in ["executable", "nvram-template"] {
+        let vars = dir.join(format!("{profile}.vars"));
+        if key == "nvram-template" && vars.exists() {
+            fs::OpenOptions::new().read(true).write(true).open(vars)?;
+        } else {
+            let path = mapping[key]["filename"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Ruta OVMF inválida"))?;
+            fs::File::open(path).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_once(src: &Path, dst: &Path) -> io::Result<()> {
     if !dst.exists() {
         let mut temp = tempfile::NamedTempFile::new_in(dst.parent().unwrap())?;

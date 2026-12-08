@@ -105,6 +105,8 @@ También puedes usar la línea de comandos:
 
 ```sh
 kemu list
+kemu doctor
+kemu doctor mi-vm
 kemu show mi-vm
 kemu edit mi-vm
 kemu help

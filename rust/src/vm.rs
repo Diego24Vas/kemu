@@ -32,6 +32,154 @@ fn read_disk_info(path: &Path, shared: bool) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+const GIB: u64 = 1 << 30;
+
+pub(super) fn storage_menu(path: &Path) -> Result<()> {
+    loop {
+        let running = runtime::disk_locked(path)?;
+        let info = read_disk_info(path, running)?;
+        let capacity = info["virtual-size"]
+            .as_u64()
+            .ok_or("Capacidad virtual desconocida")?;
+        println!("Capacidad virtual: {:.2} GiB", capacity as f64 / GIB as f64);
+        for (label, bytes) in [
+            ("Ocupación en el host", info["actual-size"].as_u64()),
+            ("Espacio libre en el host", host_free_space(path).ok()),
+        ] {
+            match bytes {
+                Some(n) => println!("{label}: {:.2} GiB", n as f64 / GIB as f64),
+                None => println!("{label}: no disponible"),
+            }
+        }
+        let mut actions = vec!["Volver"];
+        if !running && info["format"] == "qcow2" {
+            actions.push("Ampliar disco");
+        }
+        if Select::new("Almacenamiento", actions)
+            .without_filtering()
+            .prompt_skippable()?
+            != Some("Ampliar disco")
+        {
+            return Ok(());
+        }
+        let Some(size) = Text::new("Nueva capacidad total en GiB")
+            .with_validator(move |input: &str| {
+                Ok(if parse_growth(input, capacity).is_some() {
+                    Validation::Valid
+                } else {
+                    Validation::Invalid("Indica un entero mayor que la capacidad actual.".into())
+                })
+            })
+            .prompt_skippable()?
+        else {
+            continue;
+        };
+        let target = parse_growth(&size, capacity).ok_or("Capacidad inválida")?;
+        if confirm_action(
+            &format!("¿Ampliar a {} GiB?", target / GIB),
+            "Ampliar disco",
+        )? {
+            grow_disk(path, target)?;
+            println!(
+                "Disco ampliado. Extiende la partición y el sistema de archivos dentro del invitado para utilizar el espacio adicional."
+            );
+        }
+    }
+}
+
+fn parse_growth(input: &str, current: u64) -> Option<u64> {
+    input
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(GIB)
+        .filter(|n| *n > current && *n <= i64::MAX as u64)
+}
+
+fn grow_disk(path: &Path, target: u64) -> Result<()> {
+    let _lock = runtime::lock_disk(path)?;
+    let info = disk_info(path)?;
+    if info["format"] != "qcow2" || !info["virtual-size"].as_u64().is_some_and(|n| target > n) {
+        return Err("Solo se puede ampliar un QCOW2 a una capacidad mayor.".into());
+    }
+    run_disk_operation(
+        Command::new("qemu-img")
+            .args(["resize", "-f", "qcow2", "--"])
+            .arg(path)
+            .arg(target.to_string()),
+        "Ampliando disco",
+        false,
+    )
+}
+
+#[cfg(unix)]
+fn host_free_space(path: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // statvfs initializes the structure on success. The path lives through the call.
+    if unsafe { libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[cfg(windows)]
+fn host_free_space(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Ruta inválida"))?;
+    let wide: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[test]
+#[ignore = "requiere qemu-img"]
+fn grows_only_an_offline_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let disk = temp.path().join("prueba.qcow2");
+    assert!(
+        Command::new("qemu-img")
+            .args(["create", "-q", "-f", "qcow2"])
+            .arg(&disk)
+            .arg("1M")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let lock = runtime::lock_disk(&disk).unwrap();
+    assert!(grow_disk(&disk, GIB).is_err());
+    drop(lock);
+    grow_disk(&disk, GIB).unwrap();
+    assert_eq!(disk_info(&disk).unwrap()["virtual-size"], GIB);
+    assert!(grow_disk(&disk, GIB / 2).is_err());
+    assert!(parse_growth("18446744073709551615", GIB).is_none());
+    assert!(host_free_space(&disk).is_ok());
+}
+
 #[derive(Clone, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct Snapshot {

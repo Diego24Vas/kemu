@@ -103,6 +103,57 @@ pub fn restore(bundle: &Path, volume: &Path) -> Result<PathBuf> {
     let hardware = manifest["hardware"]
         .as_bool()
         .ok_or("Manifest de hardware inválido")?;
+    let origin = bundle.join("hardware");
+    install_copy(
+        &bundle.join("disk.qcow2"),
+        hardware.then_some(origin.as_path()),
+        &manifest["config"],
+        volume,
+        file,
+    )
+}
+
+pub fn clone_vm(source: &Path, name: &str, volume: &Path) -> Result<PathBuf> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("Indica un nombre de VM válido, sin ruta.".into());
+    }
+    let original = source
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .ok_or("Nombre original inválido")?;
+    if crate::mac::address(original) == crate::mac::address(name) {
+        return Err("Elige un nombre que genere una MAC distinta de la original.".into());
+    }
+    let _source_lock = runtime::lock_disk(source)?;
+    validate_disk(source)?;
+    let mut config = vm::read_config(&source.with_extension("json"))?;
+    if config["guest"].is_null() {
+        config["guest"] = serde_json::json!(guest::configured(&config, source).name);
+    }
+    config.as_object_mut().unwrap().remove("reenvios_tcp");
+    let hardware = runtime::disk_state_dir(source)?.join("hardware");
+    let has_hardware = hardware.try_exists()?;
+    install_copy(
+        source,
+        has_hardware.then_some(hardware.as_path()),
+        &config,
+        volume,
+        Path::new(&format!("{name}.qcow2")),
+    )
+}
+
+fn install_copy(
+    source: &Path,
+    hardware: Option<&Path>,
+    cfg: &serde_json::Value,
+    volume: &Path,
+    file: &Path,
+) -> Result<PathBuf> {
     fs::create_dir_all(volume)?;
     let disk = volume.canonicalize()?.join(file);
     let _lock = runtime::lock_disk(&disk)?;
@@ -113,21 +164,20 @@ pub fn restore(bundle: &Path, volume: &Path) -> Result<PathBuf> {
     }
     let stage = tempfile::tempdir_in(volume)?;
     let image = stage.path().join("disk.qcow2");
-    copy_entry(&bundle.join("disk.qcow2"), &image)?;
+    copy_entry(source, &image)?;
     validate_disk(&image)?;
     let meta = stage.path().join("config.json");
-    fs::write(&meta, serde_json::to_vec_pretty(&manifest["config"])?)?;
-    if hardware {
-        let origin = bundle.join("hardware");
-        if !fs::symlink_metadata(&origin)?.is_dir() {
+    fs::write(&meta, serde_json::to_vec_pretty(cfg)?)?;
+    if let Some(origin) = hardware {
+        if !fs::symlink_metadata(origin)?.is_dir() {
             return Err("Estado de hardware inválido".into());
         }
-        copy_entry(&origin, &stage.path().join("hardware"))?;
+        copy_entry(origin, &stage.path().join("hardware"))?;
     }
     fs::hard_link(meta, &config)?;
     let mut created_state = false;
     let publish = (|| -> io::Result<()> {
-        if hardware {
+        if hardware.is_some() {
             fs::create_dir(&state)?;
             created_state = true;
             fs::rename(stage.path().join("hardware"), state.join("hardware"))?;
@@ -142,4 +192,60 @@ pub fn restore(bundle: &Path, volume: &Path) -> Result<PathBuf> {
         return Err(e.into());
     }
     Ok(disk)
+}
+
+#[test]
+#[ignore = "requiere qemu-img"]
+fn clone_preserves_snapshots_and_isolates_disk_and_ports() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("original.qcow2");
+    for args in [
+        vec![
+            "create",
+            "-q",
+            "-f",
+            "qcow2",
+            source.to_str().unwrap(),
+            "8M",
+        ],
+        vec!["snapshot", "-c", "base", source.to_str().unwrap()],
+    ] {
+        assert!(
+            std::process::Command::new("qemu-img")
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let config =
+        serde_json::json!({"ram":"4G","reenvios_tcp":[{"host":"127.0.0.1:2222","guest_port":22}]});
+    fs::write(source.with_extension("json"), config.to_string()).unwrap();
+    let lock = runtime::lock_disk(&source).unwrap();
+    assert!(clone_vm(&source, "lab", temp.path()).is_err());
+    drop(lock);
+    let clone = clone_vm(&source, "lab", temp.path()).unwrap();
+    assert!(clone_vm(&source, "lab", temp.path()).is_err());
+    assert!(clone_vm(&source, "../escape", temp.path()).is_err());
+    let cloned = vm::read_config(&clone.with_extension("json")).unwrap();
+    assert_eq!(cloned["ram"], "4G");
+    assert!(vm::nat_rules(&cloned).unwrap().is_empty());
+    assert_eq!(
+        vm::read_config(&source.with_extension("json")).unwrap(),
+        config
+    );
+    assert_eq!(
+        vm::disk_info(&clone).unwrap()["snapshots"][0]["name"],
+        "base"
+    );
+    assert!(
+        std::process::Command::new("qemu-img")
+            .args(["resize", "-q"])
+            .arg(&clone)
+            .arg("16M")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(vm::disk_info(&source).unwrap()["virtual-size"], 8 << 20);
 }

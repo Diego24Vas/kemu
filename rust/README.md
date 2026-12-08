@@ -91,3 +91,11 @@ kemu restore /ruta/copias/mi-vm /ruta/volumen
 ```
 
 Al omitir el último argumento se usa el volumen configurado. Si eliges otro volumen, selecciónalo en Ubicaciones para ver la VM en el inventario.
+
+## Almacenamiento
+
+En los detalles de la VM, selecciona **Almacenamiento** para consultar la capacidad virtual, la ocupación del QCOW2 y el espacio libre del host. Con la VM apagada, **Ampliar disco** permite indicar la nueva capacidad total en GiB. Después de confirmar, extiende la partición y el sistema de archivos desde el invitado para aprovechar el espacio.
+
+## Clonar una VM
+
+Con la VM apagada, abre sus detalles, selecciona **Clonar** e indica un nombre nuevo. El clon aparece en el volumen configurado con un disco QCOW2 independiente, sus snapshots, configuración y estado persistente de hardware. El nombre determina una MAC distinta. Los reenvíos TCP se muestran antes de clonar y se omiten en el clon para que la original conserve sus puertos. Puedes asignarle otros desde **Puertos**.

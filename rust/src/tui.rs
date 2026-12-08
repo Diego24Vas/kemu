@@ -517,6 +517,7 @@ fn buttons(paused: Option<bool>) -> Vec<Button> {
             ("Encender", "start"),
             ("Con ISO", "boot"),
             ("Exportar copia", "export"),
+            ("Clonar", "clone"),
         ],
         Some(paused) => vec![
             (if paused { "Reanudar" } else { "Pausar" }, "pause"),
@@ -526,6 +527,7 @@ fn buttons(paused: Option<bool>) -> Vec<Button> {
         ],
     };
     items.extend([
+        ("Almacenamiento", "storage"),
         ("Diagnóstico", "doctor"),
         ("Ver logs", "logs"),
         ("Volver", "back"),
@@ -1816,8 +1818,10 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 "add" => "Importar QCOW2",
                 "locations" => "Ubicaciones",
                 "edit" => "Editar VM",
+                "storage" => "Almacenamiento",
                 "doctor" => "Diagnóstico de arranque",
                 "export" => "Exportar copia",
+                "clone" => "Clonar VM",
                 "delete" => "Eliminar VM",
                 "reset" => "Reiniciar VM",
                 "quit" => "Forzar apagado",
@@ -1876,6 +1880,28 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 return Ok(());
             }
             match action {
+                "clone" => {
+                    let source = &disks[selected];
+                    let cfg = vm::read_config(&source.with_extension("json"))?;
+                    for rule in vm::nat_rules(&cfg)? {
+                        println!(
+                            "El clon omitirá el reenvío {rule} para dejar el puerto disponible a la original."
+                        );
+                    }
+                    let suggested = format!(
+                        "{}-clon",
+                        source.file_stem().unwrap_or_default().to_string_lossy()
+                    );
+                    if let Some(name) = Text::new("Nombre de la nueva VM")
+                        .with_default(&suggested)
+                        .prompt_skippable()?
+                    {
+                        let disk = backup::clone_vm(source, &name, &p.volume_dir)?;
+                        status = format!("VM clonada en {}", disk.display());
+                    }
+                    Ok(())
+                }
+                "storage" => vm::storage_menu(&disks[selected]),
                 "doctor" => {
                     let result = vm::dispatch(
                         action,
@@ -1927,7 +1953,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             }
             Err(e) => e.to_string(),
             Ok(())
-                if matches!(action, "export" | "restore" | "nat")
+                if matches!(action, "export" | "restore" | "nat" | "clone")
                     || action.starts_with("snapshot-") =>
             {
                 status

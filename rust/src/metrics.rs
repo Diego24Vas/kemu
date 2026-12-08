@@ -1,15 +1,33 @@
 use std::{
     collections::VecDeque,
     io::{self, Read},
-    net::TcpListener,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use sysinfo::{Pid, ProcessesToUpdate, System};
+
+fn guest_source_ip(frame: &[u8], mac: [u8; 6]) -> Option<IpAddr> {
+    if frame.get(6..12)? != mac {
+        return None;
+    }
+    match frame.get(12..14)? {
+        [0x08, 0x00] if frame.len() >= 34 && frame[14] >> 4 == 4 => {
+            let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&frame[26..30]).ok()?);
+            (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast())
+                .then_some(ip.into())
+        }
+        [0x86, 0xdd] if frame.len() >= 54 && frame[14] >> 4 == 6 => {
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&frame[22..38]).ok()?);
+            (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()).then_some(ip.into())
+        }
+        _ => None,
+    }
+}
 
 pub struct Metrics {
     system: System,
@@ -18,6 +36,7 @@ pub struct Metrics {
     previous: u64,
     disk_totals: Option<(u64, u64)>,
     traffic: Option<Arc<AtomicU64>>,
+    guest_ips: Arc<Mutex<[Option<IpAddr>; 2]>>,
 }
 
 impl Metrics {
@@ -35,9 +54,23 @@ impl Metrics {
         } else {
             None
         };
+        let mac = cmd
+            .get_args()
+            .filter_map(|arg| arg.to_str())
+            .find_map(|arg| {
+                let mac = arg.split(',').find_map(|part| part.strip_prefix("mac="))?;
+                mac.split(':')
+                    .map(|octet| u8::from_str_radix(octet, 16))
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?
+                    .try_into()
+                    .ok()
+            });
+        let guest_ips = Arc::new(Mutex::new([None; 2]));
         let counter = traffic.map(|listener| {
             let counter = Arc::new(AtomicU64::new(0));
             let sink = counter.clone();
+            let ips = guest_ips.clone();
             std::thread::spawn(move || {
                 if listener.set_nonblocking(true).is_err() {
                     return;
@@ -60,6 +93,21 @@ impl Metrics {
                 while stream.read_exact(&mut header).is_ok() {
                     let size = u32::from_be_bytes(header);
                     let mut left = size as usize;
+                    // The Ethernet and IP headers fit in the first chunk.
+                    let count = left.min(buf.len());
+                    if stream.read_exact(&mut buf[..count]).is_err() {
+                        return;
+                    }
+                    left -= count;
+                    if let Some(ip) = mac.and_then(|mac| guest_source_ip(&buf[..count], mac)) {
+                        let slot = usize::from(ip.is_ipv6());
+                        let mut addresses = ips.lock().unwrap();
+                        if !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+                            || addresses[slot].is_none()
+                        {
+                            addresses[slot] = Some(ip);
+                        }
+                    }
                     while left > 0 {
                         let count = left.min(buf.len());
                         if stream.read_exact(&mut buf[..count]).is_err() {
@@ -79,8 +127,19 @@ impl Metrics {
             previous: 0,
             disk_totals: None,
             traffic: counter,
+            guest_ips,
         })
     }
+    pub fn guest_ips(&self) -> Vec<IpAddr> {
+        self.guest_ips
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+
     pub fn sample(&mut self, id: u32) {
         let elapsed = self.last.elapsed();
         if elapsed < Duration::from_secs(1) {
@@ -190,4 +249,26 @@ fn cpu_and_ram_use_assigned_limits_instead_of_observed_peaks() {
     assert_eq!(charts[0].samples, [0., 0.25, 1., 1.]);
     assert_eq!(charts[1].samples, [0., 0.25, 1., 1.]);
     assert_eq!(charts[2].scale, "3 KiB/s");
+}
+
+#[test]
+fn detects_guest_source_without_reporting_gateway_or_unassigned_ip() {
+    let mac = [0x52, 0x54, 0, 1, 2, 3];
+    let mut frame = [0; 54];
+    frame[6..12].copy_from_slice(&mac);
+    frame[12..15].copy_from_slice(&[8, 0, 0x45]);
+    frame[30..34].copy_from_slice(&[10, 0, 2, 2]);
+    assert_eq!(guest_source_ip(&frame, mac), None); // DHCP discovery.
+    frame[26..30].copy_from_slice(&[10, 0, 2, 15]);
+    assert_eq!(
+        guest_source_ip(&frame, mac),
+        Some("10.0.2.15".parse().unwrap())
+    );
+    assert_eq!(guest_source_ip(&frame, [0; 6]), None);
+    assert_eq!(guest_source_ip(&frame[..29], mac), None);
+
+    frame[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
+    let ip: Ipv6Addr = "fec0::1234".parse().unwrap();
+    frame[22..38].copy_from_slice(&ip.octets());
+    assert_eq!(guest_source_ip(&frame, mac), Some(ip.into()));
 }

@@ -213,7 +213,22 @@ fn start(
     let win = cfg["guest"] == "Windows"
         || (cfg["guest"].is_null()
             && path.parent().and_then(Path::file_name) == Some("windows".as_ref()));
+    let hw: session::Hardware = cfg
+        .get("hardware")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    if hw.secure_boot && !hw.uefi {
+        return Err("Secure Boot requiere UEFI".into());
+    }
+    let q35 = hw.uefi || hw.tpm2;
     let mut cmd = Command::new(exe);
+    if q35 {
+        cmd.args([
+            "-machine",
+            if hw.secure_boot { "q35,smm=on" } else { "q35" },
+        ]);
+    }
     let cpu = match &cfg["cpu"] {
         Value::String(cpu) => cpu.trim().parse::<u32>().ok(),
         Value::Number(cpu) => cpu.as_u64().and_then(|cpu| u32::try_from(cpu).ok()),
@@ -241,13 +256,18 @@ fn start(
         .ok_or("Ruta no representable en QEMU")?
         .replace(',', ",,");
     if win {
+        if !q35 {
+            cmd.args(["-device", "ich9-ahci,id=ahci"]);
+        }
         cmd.args([
-            "-device",
-            "ich9-ahci,id=ahci",
             "-drive",
             &format!("file={file},format=qcow2,if=none,id=disk"),
             "-device",
-            "ide-hd,drive=disk,bus=ahci.0",
+            if q35 {
+                "ide-hd,drive=disk,bus=ide.0"
+            } else {
+                "ide-hd,drive=disk,bus=ahci.0"
+            },
             "-rtc",
             "base=localtime",
         ]);
@@ -296,7 +316,7 @@ fn start(
         cmd.arg("-cdrom").arg(image);
     }
     let key = path.canonicalize()?;
-    let machine = session::Machine::launch(&cmd, &key, lock, iso.is_some(), ram, cpu)?;
+    let machine = session::Machine::launch(&cmd, win, hw, &key, lock, iso.is_some(), ram, cpu)?;
     if let Some(sessions) = sessions {
         sessions.insert(key, machine);
     } else {
@@ -367,7 +387,11 @@ pub(super) fn dispatch(
             return Ok(());
         }
         disk_info(&path)?;
+        let hardware = runtime::disk_state_dir(&path)?.join("hardware");
         fs::remove_file(path)?;
+        if hardware.exists() {
+            fs::remove_dir_all(hardware)?;
+        }
         if meta.exists() {
             fs::remove_file(meta)?;
         }
@@ -400,6 +424,25 @@ pub(super) fn dispatch(
                 .unwrap()
                 .save(&mut cfg);
             resources(&mut cfg)?;
+            if name == "Windows" || cfg.get("hardware").is_some() {
+                let old: session::Hardware = cfg
+                    .get("hardware")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?
+                    .unwrap_or_default();
+                let uefi = Confirm::new("Usar UEFI (OVMF)")
+                    .with_default(old.uefi)
+                    .prompt()?;
+                let secure_boot = uefi
+                    && Confirm::new("Activar Secure Boot")
+                        .with_default(old.secure_boot)
+                        .prompt()?;
+                let tpm2 = cfg!(target_os = "linux")
+                    && Confirm::new("Usar TPM 2.0")
+                        .with_default(old.tpm2)
+                        .prompt()?;
+                cfg["hardware"] = json!({ "uefi":uefi, "secure_boot":secure_boot, "tpm2":tpm2 });
+            }
             if Confirm::new("¿Guardar cambios?").prompt()? {
                 save(&meta, &cfg, false)?;
             }

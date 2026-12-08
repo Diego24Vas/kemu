@@ -53,8 +53,11 @@ fn label(
     )
 }
 
-fn installation_status(machine: Option<&session::Machine>) -> &'static str {
+fn installation_status(machine: Option<&session::Machine>, windows: bool) -> &'static str {
     match machine {
+        Some(m) if m.booted_with_iso() && !m.paused() && windows => {
+            "ISO Windows · Al arrancar, pulsa Espacio en la ventana QEMU para iniciar desde DVD"
+        }
         Some(m) if m.booted_with_iso() && !m.paused() => "Modo instalación (ISO)",
         _ => "",
     }
@@ -118,7 +121,10 @@ fn draw(
             0,
             1,
             w,
-            installation_status(active),
+            installation_status(
+                active,
+                guests.get(selected).is_some_and(|g| g.name == "Windows"),
+            ),
             Color::Yellow,
         )?;
         let panel_top = if h == 10 { 2 } else { 3 };
@@ -170,13 +176,14 @@ fn draw(
             )?;
         }
         if let Some(machine) = active {
+            draw_ip(&mut out, machine, split + 2, content_top, w - split - 4)?;
             draw_metrics(
                 &mut out,
                 machine,
                 split + 2,
-                content_top,
+                content_top + 1,
                 w - split - 4,
-                rows,
+                rows.saturating_sub(1),
                 3,
             )?;
         } else if let Some(path) = disks.get(selected) {
@@ -549,6 +556,37 @@ fn draw_metrics(
     Ok(())
 }
 
+fn draw_ip(
+    out: &mut impl Write,
+    machine: &session::Machine,
+    x: u16,
+    y: u16,
+    width: u16,
+) -> io::Result<()> {
+    let ips = machine
+        .network()
+        .ips
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    label(
+        out,
+        x,
+        y,
+        width,
+        &format!(
+            "Red · IP: {}",
+            if ips.is_empty() {
+                "sin IP detectada"
+            } else {
+                &ips
+            }
+        ),
+        Color::Cyan,
+    )
+}
+
 fn draw_charts(out: &mut impl Write, machine: &session::Machine, w: u16, h: u16) -> io::Result<()> {
     panel(
         out,
@@ -559,7 +597,8 @@ fn draw_charts(out: &mut impl Write, machine: &session::Machine, w: u16, h: u16)
         "\u{f080} Recursos en vivo",
         Color::DarkBlue,
     )?;
-    draw_metrics(out, machine, 2, 3, w - 4, usize::from(h - 10), 5)?;
+    draw_ip(out, machine, 2, 3, w - 4)?;
+    draw_metrics(out, machine, 2, 4, w - 4, usize::from(h - 11), 5)?;
     Ok(())
 }
 
@@ -662,6 +701,7 @@ fn details(
     path: &Path,
     machine: Option<&session::Machine>,
     button: usize,
+    ports: Option<usize>,
     log_offset: Option<usize>,
     history: &[String],
     status: &str,
@@ -694,7 +734,13 @@ fn details(
             "KEMU  ◆  {} {name} · {}  /  {}",
             guest.icon,
             guest.name,
-            if logs { "Logs" } else { "Detalles" }
+            if logs {
+                "Logs"
+            } else if ports.is_some() {
+                "1 Recursos · [2 Puertos]"
+            } else {
+                "[1 Recursos] · 2 Puertos"
+            }
         ),
         Color::Cyan,
     )?;
@@ -703,7 +749,7 @@ fn details(
         0,
         1,
         w,
-        installation_status(machine),
+        installation_status(machine, guest.name == "Windows"),
         Color::Yellow,
     )?;
     let body_height = if logs { h - 4 } else { h - 8 };
@@ -742,6 +788,51 @@ fn details(
         let start = end.saturating_sub(rows);
         for (i, line) in wrapped[start..end].iter().enumerate() {
             label(&mut out, 2, 3 + i as u16, w - 4, line, Color::White)?;
+        }
+    } else if let Some(offset) = ports {
+        panel(
+            &mut out,
+            0,
+            2,
+            w,
+            body_height,
+            "Puertos TCP en escucha",
+            Color::DarkBlue,
+        )?;
+        match machine.and_then(|m| m.network().ports.as_ref()) {
+            Some(list) if !list.is_empty() => {
+                for (row, port) in list
+                    .iter()
+                    .skip(offset.min(list.len().saturating_sub(rows)))
+                    .take(rows)
+                    .enumerate()
+                {
+                    label(
+                        &mut out,
+                        2,
+                        3 + row as u16,
+                        w - 4,
+                        &format!("TCP  {port}"),
+                        Color::White,
+                    )?;
+                }
+            }
+            data => {
+                label(
+                    &mut out,
+                    2,
+                    3,
+                    w - 4,
+                    if machine.is_none() {
+                        "Máquina apagada"
+                    } else if data.is_some() {
+                        "Sin puertos TCP en escucha"
+                    } else {
+                        "Sin datos del agente invitado"
+                    },
+                    Color::Grey,
+                )?;
+            }
         }
     } else if let Some(m) = machine {
         draw_charts(&mut out, m, w, h)?;
@@ -798,6 +889,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     }
     let mut sessions = session::Sessions::new();
     let mut detail = None::<PathBuf>;
+    let mut ports = None::<usize>;
     let mut logs = false;
     let mut log_offset: usize = 0;
     let mut button = 0usize;
@@ -850,6 +942,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         path,
                         sessions.get(path),
                         button,
+                        ports,
                         logs.then_some(log_offset),
                         archive.get(path).map(Vec::as_slice).unwrap_or_default(),
                         &status,
@@ -909,6 +1002,31 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         continue;
                     }
                     _ if logs => continue,
+                    KeyCode::Char('1') => {
+                        ports = None;
+                        continue;
+                    }
+                    KeyCode::Char('2') => {
+                        ports = Some(0);
+                        continue;
+                    }
+                    KeyCode::Down if ports.is_some() => {
+                        ports = Some(
+                            (ports.unwrap() + 1).min(
+                                machine
+                                    .and_then(|m| m.network().ports.as_ref())
+                                    .map_or(0, Vec::len)
+                                    .saturating_sub(usize::from(
+                                        terminal::size()?.1.saturating_sub(10),
+                                    )),
+                            ),
+                        );
+                        continue;
+                    }
+                    KeyCode::Up if ports.is_some() => {
+                        ports = ports.map(|n| n.saturating_sub(1));
+                        continue;
+                    }
                     KeyCode::Char('x') if machine.is_some() => break "quit",
                     KeyCode::Char('r') if machine.is_some() => break "reset",
                     KeyCode::Tab | KeyCode::Right => {
@@ -953,6 +1071,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 KeyCode::Char('u') => break "locations",
                 KeyCode::Enter if !disks.is_empty() => {
                     detail = disks.get(selected).cloned();
+                    ports = None;
                     button = 0;
                     logs = false;
                 }
@@ -1492,24 +1611,53 @@ pub(super) fn creation_form(
         "Red",
         "Interfaz puente",
         "Disco (GiB)",
+        "Firmware",
+        "Secure Boot",
+        "TPM 2.0",
     ];
-    let mut values = ["", "Linux", "2", "2", "NAT", "br0", "20"].map(String::from);
+    let mut values = [
+        "", "Linux", "2", "2", "NAT", "br0", "20", "BIOS", "No", "No",
+    ]
+    .map(String::from);
     let mut ram_unit = 'G';
     let options: Vec<_> = guest::OPTIONS.iter().map(|g| g.name).collect();
     let initial = image.map(guest::detect).unwrap_or(&guest::OPTIONS[0]);
     values[1] = initial.name.into();
+    let windows_defaults = |v: &mut [String; 10]| {
+        let modern = v[1] == "Windows" && !import;
+        v[7] = if modern { "UEFI (OVMF)" } else { "BIOS" }.into();
+        v[8] = if modern { "Sí" } else { "No" }.into();
+        v[9] = if modern && cfg!(target_os = "linux") {
+            "Sí"
+        } else {
+            "No"
+        }
+        .into();
+    };
+    windows_defaults(&mut values);
+    if values[1] == "Windows" && !import {
+        values[2] = "4".into();
+        values[6] = "64".into();
+    }
     let mut focus = 0usize;
     let mut replace = true;
     let mut error = "";
     loop {
         let fields: Vec<_> = (0..names.len())
-            .filter(|i| (*i != 5 || values[4] == "Bridge") && (*i != 6 || !import))
+            .filter(|i| {
+                (*i != 5 || values[4] == "Bridge")
+                    && (*i != 6 || !import)
+                    && (*i < 7 || values[1] == "Windows")
+                    && (*i != 8 || values[7] != "BIOS")
+                    && (*i != 9 || cfg!(target_os = "linux"))
+            })
             .collect();
         let field = fields.get(focus).copied();
         let (w, h) = terminal::size()?;
         let mut out = io::stdout().lock();
         queue!(out, Hide, Clear(ClearType::All))?;
-        if w >= 38 && h >= 18 {
+        let min_height = (fields.len() as u16 + 11).max(18);
+        if w >= 38 && h >= min_height {
             let guest = guest::OPTIONS
                 .iter()
                 .find(|guest| guest.name == values[1])
@@ -1568,7 +1716,7 @@ pub(super) fn creation_form(
             for (row, &i) in fields.iter().enumerate() {
                 let active = focus == row;
                 let prefix = if active { "›" } else { " " };
-                let suffix = if i == 1 || i == 4 {
+                let suffix = if i == 1 || i == 4 || i >= 7 {
                     "  ‹ ›"
                 } else if active && i != 2 {
                     "▏"
@@ -1639,11 +1787,13 @@ pub(super) fn creation_form(
         {
             return Ok(None);
         }
-        if w < 38 || h < 18 {
+        if w < 38 || h < min_height {
             continue;
         }
         let choices: &[&str] = match field {
             Some(1) => &options,
+            Some(7) => &["BIOS", "UEFI (OVMF)"],
+            Some(8 | 9) => &["Sí", "No"],
             Some(4) => &["NAT", "Ninguna", "Bridge"],
             _ => &[],
         };
@@ -1686,6 +1836,9 @@ pub(super) fn creation_form(
                     .find(|g| g.name == values[1])
                     .unwrap()
                     .save(&mut config);
+                if values[1] == "Windows" {
+                    config["hardware"] = serde_json::json!({"uefi":values[7]!="BIOS","secure_boot":values[7]!="BIOS" && values[8]=="Sí","tpm2":values[9]=="Sí"});
+                }
                 if values[4] == "Bridge" {
                     config["nombre_bridge"] = values[5].trim().into();
                 }
@@ -1715,6 +1868,17 @@ pub(super) fn creation_form(
                     choices.len() - 1
                 };
                 values[i] = choices[(current + delta) % choices.len()].into();
+                if i == 1 {
+                    windows_defaults(&mut values);
+                    if !import && values[1] == "Windows" {
+                        if values[2] == "2" && ram_unit == 'G' {
+                            values[2] = "4".into();
+                        }
+                        if values[6] == "20" {
+                            values[6] = "64".into();
+                        }
+                    }
+                }
             }
             KeyCode::Backspace if choices.is_empty() => {
                 if let Some(i) = field {

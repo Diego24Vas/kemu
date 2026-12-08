@@ -36,3 +36,13 @@ Enter abre los detalles de la VM. Tab y las flechas horizontales recorren los bo
 Enter activa el botón seleccionado. L (minúscula) abre los logs de QEMU y Esc vuelve.
 Las gráficas muestran CPU del proceso respecto a las vCPU asignadas, RAM
 residente y tráfico total de su interfaz virtual.
+
+En los detalles, 1 abre Recursos y 2 abre Puertos. La IP y los puertos TCP
+en escucha se consultan mediante QEMU Guest Agent. Kemu también puede
+detectar la IP de una VM en los paquetes que envía su tarjeta de red. Para
+consultar los puertos, instala y
+activa el agente en el invitado. Windows necesita el controlador VirtIO Serial.
+Para la lista de puertos, el agente debe permitir guest-exec y guest-exec-status.
+Linux usa ss y Windows usa PowerShell. El canal se crea al arrancar la VM en
+un host Unix. Si ya estaba encendida antes de actualizar Kemu, apágala e
+iníciala de nuevo para agregar el canal.

@@ -11,10 +11,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Default, Serialize, Deserialize, Clone, Copy)]
+pub struct Hardware {
+    pub uefi: bool,
+    pub secure_boot: bool,
+    pub tpm2: bool,
+}
+
 pub type Sessions = BTreeMap<PathBuf, Machine>;
 
 #[derive(Serialize, Deserialize)]
 struct Launch {
+    windows_guest: bool,
+    hardware: Hardware,
     program: OsString,
     args: Vec<OsString>,
     booted_with_iso: bool,
@@ -27,6 +36,8 @@ struct Snapshot {
     id: OsString,
     paused: bool,
     booted_with_iso: bool,
+    #[serde(default)]
+    network: crate::network::Network,
     charts: Vec<Chart>,
     logs: Vec<String>,
 }
@@ -71,6 +82,8 @@ fn private_dir(path: &Path) -> io::Result<()> {
 impl Machine {
     pub fn launch(
         cmd: &Command,
+        windows_guest: bool,
+        hardware: Hardware,
         disk: &Path,
         lock: File,
         booted_with_iso: bool,
@@ -86,6 +99,8 @@ impl Machine {
         write_json(
             &start.path().join("launch.json"),
             &Launch {
+                windows_guest,
+                hardware,
                 program: cmd.get_program().to_os_string(),
                 args: cmd.get_args().map(OsString::from).collect(),
                 booted_with_iso,
@@ -168,6 +183,9 @@ impl Machine {
     pub fn booted_with_iso(&self) -> bool {
         self.snapshot.booted_with_iso
     }
+    pub fn network(&self) -> &crate::network::Network {
+        &self.snapshot.network
+    }
     pub fn charts(&self) -> &[Chart] {
         &self.snapshot.charts
     }
@@ -232,6 +250,22 @@ fn supervise(disk: &Path, start: &Path) -> io::Result<()> {
     let launch: Launch = read_json(&start.join("launch.json"))?;
     let mut cmd = Command::new(launch.program);
     cmd.args(launch.args);
+    let network = std::sync::Arc::new(std::sync::Mutex::new(crate::network::Network::default()));
+    #[cfg(unix)]
+    let _agent = crate::network::agent::attach(&mut cmd, launch.windows_guest, network.clone())?;
+    let hw = launch.hardware;
+    let persistent = directory.join("hardware");
+    if hw.uefi || hw.tpm2 {
+        private_dir(&persistent)?;
+    }
+    if hw.uefi {
+        crate::hardware::pflash(&mut cmd, &persistent, hw.secure_boot)?;
+    }
+    let _tpm = if hw.tpm2 {
+        Some(crate::hardware::tpm(&mut cmd, &persistent)?)
+    } else {
+        None
+    };
     let mut qemu = runtime::Qemu::launch(
         &mut cmd,
         lock,
@@ -241,12 +275,17 @@ fn supervise(disk: &Path, start: &Path) -> io::Result<()> {
     )?;
     let id = start.file_name().unwrap().to_os_string();
     let publish = |qemu: &runtime::Qemu| {
+        let mut network = network.lock().unwrap().clone();
+        if network.ips.is_empty() {
+            network.ips = qemu.metrics.guest_ips();
+        }
         write_json(
             &state,
             &Snapshot {
                 id: id.clone(),
                 paused: qemu.paused,
                 booted_with_iso: qemu.booted_with_iso,
+                network,
                 charts: qemu
                     .metrics
                     .charts(qemu.assigned_vcpus, vm::ram_mib(&qemu.assigned_ram)),

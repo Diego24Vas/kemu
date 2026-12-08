@@ -1,6 +1,8 @@
 mod guest;
+mod hardware;
 mod mac;
 mod metrics;
+mod network;
 mod preferences;
 mod runtime;
 mod session;

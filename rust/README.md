@@ -78,3 +78,16 @@ pestaña puedes ver toda la lista.
 Los snapshots guardan el disco QCOW2. La gestión requiere BIOS y TPM
 desactivado. Al restaurar, se pierden los cambios del disco posteriores al
 punto seleccionado.
+
+## Copia completa de una VM apagada
+
+En Recursos, selecciona **Exportar copia** y navega con las flechas hasta la carpeta de destino. Pulsa Enter para crear dentro la carpeta NOMBRE-copia. La copia incluye el QCOW2 independiente con sus snapshots internos, la configuración y el estado persistente de UEFI y TPM presente en la VM. Las ISO y el firmware del host se referencian por ruta.
+
+Para recuperar la VM desde el inventario, pulsa **c** (Importar copia). Entra con **→** en la carpeta exportada y confirma con **Enter**. Kemu recupera la VM en el volumen actual. El nombre original debe estar libre. También puedes usar la CLI y elegir otro directorio de volúmenes.
+
+```sh
+kemu export mi-vm /ruta/copias/mi-vm
+kemu restore /ruta/copias/mi-vm /ruta/volumen
+```
+
+Al omitir el último argumento se usa el volumen configurado. Si eliges otro volumen, selecciónalo en Ubicaciones para ver la VM en el inventario.

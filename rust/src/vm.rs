@@ -610,7 +610,7 @@ fn start(
     Ok(())
 }
 
-fn matches_vm(disk: &Path, name: &Path) -> bool {
+pub(super) fn matches_vm(disk: &Path, name: &Path) -> bool {
     disk == name
         || disk.file_stem() == Some(name.as_os_str())
         || disk.file_name() == Some(name.as_os_str())
@@ -661,7 +661,7 @@ pub(super) fn dispatch(
     match cmd {
         "help" | "--help" | "-h" => {
             println!(
-                "kemu install [ISO] | add [QCOW2] | start [VM] | doctor [VM] | status [VM] [--json] | pause VM | resume VM | shutdown VM | logs VM | list | show [VM] | edit [VM] | delete [VM] | help"
+                "kemu install [ISO] | add [QCOW2] | start [VM] | export VM CARPETA | restore CARPETA [VOLUMEN] | doctor [VM] | status [VM] [--json] | pause VM | resume VM | shutdown VM | logs VM | list | show [VM] | edit [VM] | delete [VM] | help"
             );
             println!("Reanudar una instalación: kemu start VM --iso RUTA");
             return Ok(());

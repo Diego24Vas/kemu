@@ -1,3 +1,4 @@
+mod backup;
 mod guest;
 mod hardware;
 mod mac;
@@ -85,6 +86,32 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut preferences = Preferences::load(&config_path, &home)?;
 
     if let Some(cmd) = command {
+        if cmd == "export" || cmd == "restore" {
+            let source = PathBuf::from(args.next().ok_or("Indica la VM o carpeta de copia.")?);
+            let destination = args.next().map(PathBuf::from);
+            if args.next().is_some() {
+                return Err("Demasiados argumentos".into());
+            }
+            if cmd == "restore" {
+                let disk = backup::restore(
+                    &source,
+                    destination.as_deref().unwrap_or(&preferences.volume_dir),
+                )?;
+                println!("VM restaurada en {}", disk.display());
+            } else {
+                let dest = destination.ok_or("Indica una carpeta nueva para la copia.")?;
+                let disks: Vec<_> = vm::inventory(&home, &preferences)?
+                    .into_iter()
+                    .filter(|d| vm::matches_vm(d, &source))
+                    .collect();
+                let [disk] = disks.as_slice() else {
+                    return Err("Indica una VM existente y única.".into());
+                };
+                backup::export(disk, &dest)?;
+                println!("Copia guardada en {}", dest.display());
+            }
+            return Ok(());
+        }
         if cmd == "status" {
             let mut json = false;
             let mut target = None;
@@ -212,6 +239,7 @@ fn configure_locations(
             volume.as_str(),
             "Añadir carpeta de búsqueda",
             "Quitar carpeta de búsqueda",
+            "Restaurar copia en el volumen actual",
             "Volver",
         ];
         let Some(action) = Select::new("Ubicaciones", options).raw_prompt_skippable()? else {
@@ -252,6 +280,12 @@ fn configure_locations(
                 {
                     preferences.image_dirs.remove(choice.index);
                     preferences.save(config_path)?;
+                }
+            }
+            3 => {
+                if let Some(bundle) = ask_directory("Carpeta de la copia", None, home, true)? {
+                    let disk = backup::restore(&bundle, &preferences.volume_dir)?;
+                    println!("VM restaurada en {}", disk.display());
                 }
             }
             _ => return Ok(()),

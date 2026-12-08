@@ -502,7 +502,7 @@ fn draw(
             0,
             h - 1,
             w,
-            "i instalar  a importar  u ubicaciones  F5 actualizar  q salir",
+            "i instalar  a QCOW2  c importar copia  u ubicaciones  F5 actualizar  q salir",
             Color::Cyan,
         )?;
     }
@@ -513,7 +513,11 @@ fn draw(
 type Button = (&'static str, &'static str);
 fn buttons(paused: Option<bool>) -> Vec<Button> {
     let mut items = match paused {
-        None => vec![("Encender", "start"), ("Con ISO", "boot")],
+        None => vec![
+            ("Encender", "start"),
+            ("Con ISO", "boot"),
+            ("Exportar copia", "export"),
+        ],
         Some(paused) => vec![
             (if paused { "Reanudar" } else { "Pausar" }, "pause"),
             ("Apagar", "shutdown"),
@@ -1734,6 +1738,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 KeyCode::F(5) => break "refresh",
                 KeyCode::Char('i') => break "install",
                 KeyCode::Char('a') => break "add",
+                KeyCode::Char('c') => break "restore",
                 KeyCode::Char('u') => break "locations",
                 KeyCode::Enter if !disks.is_empty() => {
                     detail = disks.get(selected).cloned();
@@ -1769,13 +1774,34 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             if action == "refresh" {
                 return Ok(());
             }
+            if action == "restore" {
+                if let Some(bundle) = browse(None, "Importar copia", home, p)? {
+                    let disk = backup::restore(&bundle, &p.volume_dir)?;
+                    status = format!("Copia importada en {}", disk.display());
+                }
+                return Ok(());
+            }
+            if action == "export" {
+                if let Some(parent) = browse(None, "Destino de la copia", home, p)? {
+                    let disk = &disks[selected];
+                    let mut name = disk
+                        .file_stem()
+                        .ok_or("Nombre de disco inválido")?
+                        .to_owned();
+                    name.push("-copia");
+                    let dest = parent.join(name);
+                    backup::export(disk, &dest)?;
+                    status = format!("Copia guardada en {}", dest.display());
+                }
+                return Ok(());
+            }
             let kind = match action {
                 "boot" | "install" => Some(ImageKind::Iso),
                 "add" => Some(ImageKind::Qcow2),
                 _ => None,
             };
             let image = if let Some(kind) = kind {
-                match browse(kind, home, p)? {
+                match browse(Some(kind), &kind.extension().to_uppercase(), home, p)? {
                     Some(path) => Some(path),
                     None => return Ok(()),
                 }
@@ -1791,6 +1817,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 "locations" => "Ubicaciones",
                 "edit" => "Editar VM",
                 "doctor" => "Diagnóstico de arranque",
+                "export" => "Exportar copia",
                 "delete" => "Eliminar VM",
                 "reset" => "Reiniciar VM",
                 "quit" => "Forzar apagado",
@@ -1899,7 +1926,12 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 launch_error_summary(&error).into()
             }
             Err(e) => e.to_string(),
-            Ok(()) if action == "nat" || action.starts_with("snapshot-") => status,
+            Ok(())
+                if matches!(action, "export" | "restore" | "nat")
+                    || action.starts_with("snapshot-") =>
+            {
+                status
+            }
             Ok(()) if action == "shutdown" => "Apagado solicitado al invitado".into(),
             Ok(()) => String::new(),
         };
@@ -2314,7 +2346,7 @@ fn nat_host_error(
         .then_some("El puerto del host se superpone con otra regla NAT de esta VM.")
 }
 
-fn entries(dir: &Path, kind: ImageKind) -> io::Result<Vec<(bool, PathBuf)>> {
+fn entries(dir: &Path, kind: Option<ImageKind>) -> io::Result<Vec<(bool, PathBuf)>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -2331,7 +2363,7 @@ fn entries(dir: &Path, kind: ImageKind) -> io::Result<Vec<(bool, PathBuf)>> {
         }
         let path = entry.path();
         let folder = path.is_dir();
-        if folder || (has_extension(&path, kind.extension()) && path.is_file()) {
+        if folder || (kind.is_some_and(|k| has_extension(&path, k.extension())) && path.is_file()) {
             paths.push((folder, path));
         }
     }
@@ -2385,7 +2417,12 @@ fn directory_column(
     Ok(())
 }
 
-fn browse(kind: ImageKind, home: &Path, p: &Preferences) -> Result<Option<PathBuf>> {
+fn browse(
+    kind: Option<ImageKind>,
+    title: &str,
+    home: &Path,
+    p: &Preferences,
+) -> Result<Option<PathBuf>> {
     let roots: Vec<_> = p
         .image_dirs
         .iter()
@@ -2435,10 +2472,7 @@ fn browse(kind: ImageKind, home: &Path, p: &Preferences) -> Result<Option<PathBu
                     0,
                     0,
                     w,
-                    &format!(
-                        "KEMU  ◆  Explorador  /  {}",
-                        kind.extension().to_uppercase()
-                    ),
+                    &format!("KEMU  ◆  Explorador  /  {title}"),
                     Color::Cyan,
                 )?;
                 panel(&mut out, 0, 2, w, 3, "Filtro", Color::DarkCyan)?;
@@ -2554,7 +2588,11 @@ fn browse(kind: ImageKind, home: &Path, p: &Preferences) -> Result<Option<PathBu
                     0,
                     h.saturating_sub(2),
                     w,
-                    "↑↓/jk mover   ←/h subir   →/l entrar   Enter elegir",
+                    if kind.is_none() {
+                        "↑↓ mover   ← subir   → entrar   Enter usar carpeta actual"
+                    } else {
+                        "↑↓/jk mover   ←/h subir   →/l entrar   Enter elegir"
+                    },
                     Color::Cyan,
                 )?;
                 label(
@@ -2621,6 +2659,7 @@ fn browse(kind: ImageKind, home: &Path, p: &Preferences) -> Result<Option<PathBu
                     Some(roots[root].to_owned())
                 }
                 KeyCode::Home => Some(home.to_owned()),
+                KeyCode::Enter if kind.is_none() => return Ok(Some(dir)),
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => match visible.get(index) {
                     Some((true, path)) => Some(path.clone()),
                     Some((false, path)) if key.code == KeyCode::Enter => {
@@ -2666,7 +2705,7 @@ fn browser_keeps_directories_and_only_requested_image_type() {
         (ImageKind::Iso, "boot.ISO"),
         (ImageKind::Qcow2, "guest.qcow2"),
     ] {
-        let items = entries(root.path(), kind).unwrap();
+        let items = entries(root.path(), Some(kind)).unwrap();
         assert_eq!(
             items,
             vec![

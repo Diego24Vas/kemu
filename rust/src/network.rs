@@ -1,10 +1,27 @@
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::{collections::BTreeMap, net::IpAddr};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Listener {
+    pub port: u16,
+    pub address: String,
+    pub process: Option<String>,
+    pub pid: Option<u32>,
+    pub user: Option<String>,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Network {
     pub ips: Vec<IpAddr>,
+    #[serde(default)]
+    pub prefixes: BTreeMap<IpAddr, u8>,
     pub ports: Option<Vec<u16>>,
+    #[serde(default)]
+    pub listeners: Vec<Listener>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub nat_rules: Option<Vec<String>>,
 }
 
 #[cfg(unix)]
@@ -36,7 +53,7 @@ pub mod agent {
                 .ok_or_else(|| io::Error::other("Operación no disponible en el agente"))
         }
 
-        fn listeners(&mut self, windows: bool) -> io::Result<Vec<u16>> {
+        fn listeners(&mut self, windows: bool) -> io::Result<Vec<Listener>> {
             let (path, args) = if windows {
                 (
                     "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
@@ -44,11 +61,17 @@ pub mod agent {
                         "-NoProfile",
                         "-NonInteractive",
                         "-Command",
-                        "$ErrorActionPreference='Stop'; [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object {$_.Port}",
+                        r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $procs=@{}; Get-Process -IncludeUserName -ErrorAction SilentlyContinue | ForEach-Object {$procs[$_.Id]=$_}; $items=@(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object {$p=$procs[[int]$_.OwningProcess]; @{port=$_.LocalPort;address=$_.LocalAddress;pid=$_.OwningProcess;process=$p.ProcessName;user=$p.UserName}}); ConvertTo-Json -InputObject $items -Compress"#,
                     ],
                 )
             } else {
-                ("ss", vec!["-H", "-ltn"])
+                (
+                    "sh",
+                    vec![
+                        "-c",
+                        "ss -H -ltnp || exit 1; echo @USERS; ps -eo pid=,user= || true",
+                    ],
+                )
             };
             let job = self.call(
                 "guest-exec",
@@ -81,25 +104,65 @@ pub mod agent {
                 if !output.status.success() {
                     break;
                 }
-                let ports = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|line| {
-                        if windows {
-                            line.trim().parse().ok()
-                        } else {
-                            line.split_whitespace()
-                                .nth(3)?
-                                .rsplit(':')
-                                .next()?
-                                .parse()
-                                .ok()
-                        }
-                    })
-                    .collect::<BTreeSet<_>>();
-                return Ok(ports.into_iter().collect());
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut listeners: Vec<Listener> = if windows {
+                    serde_json::from_str(text.trim())?
+                } else {
+                    linux_listeners(&text)?
+                };
+                listeners
+                    .sort_by(|a, b| (a.port, &a.address, a.pid).cmp(&(b.port, &b.address, b.pid)));
+                return Ok(listeners);
             }
             Err(io::Error::other("Puertos no disponibles"))
         }
+    }
+
+    fn linux_listeners(text: &str) -> io::Result<Vec<Listener>> {
+        let (sockets, users) = text
+            .split_once("@USERS")
+            .ok_or_else(|| io::Error::other("Muestra incompleta"))?;
+        let users: BTreeMap<_, _> = users
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                Some((fields.next()?.parse::<u32>().ok()?, fields.next()?))
+            })
+            .collect();
+        let mut listeners = Vec::new();
+        for line in sockets.lines() {
+            let Some((address, port)) = line
+                .split_whitespace()
+                .nth(3)
+                .and_then(|s| s.rsplit_once(':'))
+            else {
+                continue;
+            };
+            let Ok(port) = port.parse() else { continue };
+            let base = Listener {
+                port,
+                address: address.trim_matches(['[', ']']).into(),
+                ..Default::default()
+            };
+            let mut count = 0;
+            for entry in line.split("(\"").skip(1) {
+                let Some((name, fields)) = entry.split_once("\",pid=") else {
+                    continue;
+                };
+                let pid = fields.split(',').next().and_then(|s| s.parse().ok());
+                listeners.push(Listener {
+                    process: Some(name.into()),
+                    pid,
+                    user: pid.and_then(|id| users.get(&id).map(|u| u.to_string())),
+                    ..base.clone()
+                });
+                count += 1;
+            }
+            if count == 0 {
+                listeners.push(base);
+            }
+        }
+        Ok(listeners)
     }
 
     fn sample(path: &Path, windows: bool) -> io::Result<Network> {
@@ -128,19 +191,39 @@ pub mod agent {
             return Err(io::Error::other("Agente sin sincronizar"));
         }
         let interfaces = agent.call("guest-network-get-interfaces", json!({}))?;
-        let ips = interfaces
+        let prefixes = interfaces
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|i| i["ip-addresses"].as_array().into_iter().flatten())
-            .filter_map(|a| a["ip-address"].as_str()?.parse::<IpAddr>().ok())
-            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+            .filter_map(|address| {
+                let ip = address["ip-address"].as_str()?.parse::<IpAddr>().ok()?;
+                if ip.is_loopback() || ip.is_unspecified() {
+                    return None;
+                }
+                let prefix = address["prefix"]
+                    .as_u64()
+                    .filter(|prefix| *prefix <= if ip.is_ipv4() { 32 } else { 128 })
+                    .map(|prefix| prefix as u8);
+                Some((ip, prefix))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let listeners = agent.listeners(windows).ok();
         Ok(Network {
-            ips,
-            ports: agent.listeners(windows).ok(),
+            ips: prefixes.keys().copied().collect(),
+            prefixes: prefixes
+                .into_iter()
+                .filter_map(|(ip, prefix)| Some((ip, prefix?)))
+                .collect(),
+            ports: listeners.as_ref().map(|list| {
+                list.iter()
+                    .map(|item| item.port)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            }),
+            listeners: listeners.unwrap_or_default(),
+            ..Default::default()
         })
     }
 
@@ -171,6 +254,13 @@ pub mod agent {
         let _ = child.wait();
         let result = result.unwrap();
         assert!(result.ports.unwrap().contains(&port));
+        let socket = result
+            .listeners
+            .iter()
+            .find(|l| l.port == port && l.address == "127.0.0.1")
+            .unwrap();
+        assert_eq!(socket.pid, Some(std::process::id()));
+        assert!(socket.process.is_some() && socket.user.is_some());
         assert!(result.ips.iter().all(|ip| !ip.is_loopback()));
     }
 
@@ -193,8 +283,40 @@ pub mod agent {
             "virtserialport,chardev=kemuagent,name=org.qemu.guest_agent.0",
         ]);
         thread::spawn(move || {
+            let mut previous = None::<BTreeSet<(u16, String)>>;
+            let mut events = std::collections::VecDeque::new();
             while path.parent().is_some_and(Path::is_dir) {
-                *current.lock().unwrap() = sample(&path, windows).unwrap_or_default();
+                let mut snapshot = sample(&path, windows).unwrap_or_default();
+                if snapshot.ports.is_some() {
+                    let now: BTreeSet<_> = snapshot
+                        .listeners
+                        .iter()
+                        .map(|s| (s.port, s.address.clone()))
+                        .collect();
+                    if let Some(old) = previous.replace(now.clone()) {
+                        let seconds = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs()
+                            % 86400;
+                        for (state, changes) in [
+                            ("Abierto", now.difference(&old)),
+                            ("Cerrado", old.difference(&now)),
+                        ] {
+                            for (port, address) in changes {
+                                events.push_front(format!(
+                                    "{:02}:{:02}:{:02} UTC   {state}   {address} · TCP {port}",
+                                    seconds / 3600,
+                                    seconds / 60 % 60,
+                                    seconds % 60
+                                ));
+                                events.truncate(32);
+                            }
+                        }
+                    }
+                }
+                snapshot.events = events.iter().cloned().collect();
+                *current.lock().unwrap() = snapshot;
                 thread::sleep(Duration::from_secs(5));
             }
         });

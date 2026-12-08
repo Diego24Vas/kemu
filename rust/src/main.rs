@@ -18,7 +18,7 @@ use std::{
     process::ExitCode,
 };
 
-use inquire::{CustomType, InquireError, Select, Text, validator::Validation};
+use inquire::{InquireError, Select, Text, validator::Validation};
 use preferences::{Preferences, create_directory, has_extension};
 
 #[derive(Clone, Copy)]
@@ -271,21 +271,6 @@ fn ask_directory(
         .map(|input| path::absolute(expand_path(&input, home)))
         .transpose()
         .map_err(Into::into)
-}
-
-fn ask_size(message: &str, default: u32) -> Result<u32, InquireError> {
-    CustomType::new(message)
-        .with_default(default)
-        .with_error_message("Ingresa un número entero mayor que cero.")
-        .with_validator(|size: &u32| {
-            if *size == 0 {
-                return Ok(Validation::Invalid(
-                    "El tamaño debe ser mayor que cero.".into(),
-                ));
-            }
-            Ok(Validation::Valid)
-        })
-        .prompt()
 }
 
 fn expand_path(input: &str, home: &Path) -> PathBuf {

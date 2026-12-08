@@ -74,6 +74,11 @@ impl Qemu {
             let details = String::from_utf8_lossy(&details);
             return Err(io::Error::other(format!("{e}\n{}", details.trim())));
         }
+        machine.record(if booted_with_iso {
+            "QEMU iniciado desde ISO"
+        } else {
+            "QEMU iniciado desde disco"
+        });
         Ok(machine)
     }
     fn message(&mut self) -> io::Result<Value> {
@@ -146,7 +151,11 @@ impl Qemu {
         lines
     }
     pub fn finished(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        if let Ok(Some(status)) = self.child.try_wait() {
+            self.record(&format!("QEMU finalizó ({status})"));
+            return true;
+        }
+        false
     }
 }
 

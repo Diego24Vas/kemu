@@ -16,7 +16,7 @@ fn execute(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-fn disk_info(path: &Path) -> Result<Value> {
+pub(super) fn disk_info(path: &Path) -> Result<Value> {
     let out = Command::new("qemu-img")
         .args(["info", "--output=json"])
         .arg(path)
@@ -143,34 +143,6 @@ pub(super) fn ram_display(ram: &str) -> String {
     }
 }
 
-fn resources(cfg: &mut Value) -> Result<()> {
-    let ram = Text::new("RAM (2 = 2 GiB, o escribe 512M)")
-        .with_default(cfg["ram"].as_str().unwrap_or("2G"))
-        .with_validator(|input: &str| {
-            Ok(if normalize_ram(input).is_some() {
-                Validation::Valid
-            } else {
-                Validation::Invalid("Ingresa una cantidad válida, por ejemplo 2G o 512M.".into())
-            })
-        })
-        .prompt()?;
-    cfg["ram"] = json!(normalize_ram(&ram).ok_or("RAM inválida")?);
-    let cpu = cfg["cpu"]
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .or_else(|| cfg["cpu"].as_u64().and_then(|n| n.try_into().ok()))
-        .unwrap_or(2);
-    cfg["cpu"] = json!(ask_size("vCPU", cpu)?.to_string());
-    let net = Select::new("Red", vec!["Conservar", "NAT", "Ninguna", "Bridge"]).prompt()?;
-    if net != "Conservar" {
-        cfg["tipo_conexion"] = json!(net);
-    }
-    if net == "Bridge" {
-        cfg["nombre_bridge"] = json!(Text::new("Interfaz puente").prompt()?);
-    }
-    Ok(())
-}
-
 fn start(
     path: &Path,
     cfg: &mut Value,
@@ -284,7 +256,24 @@ fn start(
                 cfg["nombre_bridge"].as_str().unwrap_or("br0")
             )
         } else {
-            "user".into()
+            #[derive(serde::Deserialize)]
+            struct Forward {
+                host: std::net::SocketAddrV4,
+                guest_port: u16,
+            }
+            let rules: Vec<Forward> = cfg
+                .get("reenvios_tcp")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?
+                .unwrap_or_default();
+            let mut backend = String::from("user");
+            for rule in rules {
+                if rule.host.port() == 0 || rule.guest_port == 0 {
+                    return Err("El puerto de reenvío debe ser mayor que cero".into());
+                }
+                backend.push_str(&format!(",hostfwd=tcp:{}-:{}", rule.host, rule.guest_port));
+            }
+            backend
         };
         let model = cfg["modelo_adaptador"]
             .as_str()
@@ -387,8 +376,16 @@ pub(super) fn dispatch(
             return Ok(());
         }
         disk_info(&path)?;
-        let hardware = runtime::disk_state_dir(&path)?.join("hardware");
+        let directory = runtime::disk_state_dir(&path)?;
+        let hardware = directory.join("hardware");
         fs::remove_file(path)?;
+        for name in ["last-log.json", "state.json"] {
+            match fs::remove_file(directory.join(name)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         if hardware.exists() {
             fs::remove_dir_all(hardware)?;
         }
@@ -397,7 +394,9 @@ pub(super) fn dispatch(
         }
         return Ok(());
     }
-    println!("{}", path.display());
+    if cmd != "edit" {
+        println!("{}", path.display());
+    }
     let mut cfg: Value = serde_json::from_reader(
         fs::File::open(&meta).map_err(|e| format!("{}: {e}", meta.display()))?,
     )?;
@@ -407,44 +406,19 @@ pub(super) fn dispatch(
     match cmd {
         "show" => println!("{}", serde_json::to_string_pretty(&cfg)?),
         "edit" => {
-            println!("{cfg}");
-            let options: Vec<_> = guest::OPTIONS.iter().map(|g| g.name).collect();
-            let current = guest::configured(&cfg, &path);
-            let name = Select::new("Sistema invitado", options)
-                .with_starting_cursor(
-                    guest::OPTIONS
-                        .iter()
-                        .position(|g| g.name == current.name)
-                        .unwrap(),
-                )
-                .prompt()?;
-            guest::OPTIONS
-                .iter()
-                .find(|g| g.name == name)
-                .unwrap()
-                .save(&mut cfg);
-            resources(&mut cfg)?;
-            if name == "Windows" || cfg.get("hardware").is_some() {
-                let old: session::Hardware = cfg
-                    .get("hardware")
-                    .map(|v| serde_json::from_value(v.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let uefi = Confirm::new("Usar UEFI (OVMF)")
-                    .with_default(old.uefi)
-                    .prompt()?;
-                let secure_boot = uefi
-                    && Confirm::new("Activar Secure Boot")
-                        .with_default(old.secure_boot)
-                        .prompt()?;
-                let tpm2 = cfg!(target_os = "linux")
-                    && Confirm::new("Usar TPM 2.0")
-                        .with_default(old.tpm2)
-                        .prompt()?;
-                cfg["hardware"] = json!({ "uefi":uefi, "secure_boot":secure_boot, "tpm2":tpm2 });
+            if runtime::disk_locked(&path)? {
+                return Err("Apaga la VM antes de editar su configuración.".into());
             }
-            if Confirm::new("¿Guardar cambios?").prompt()? {
-                save(&meta, &cfg, false)?;
+            if let Some(updated) = tui::edit_form(&path, &cfg)? {
+                let _lock = runtime::lock_disk(&path)?;
+                let current: Value = serde_json::from_reader(fs::File::open(&meta)?)?;
+                if current != cfg {
+                    return Err(
+                        "La configuración cambió durante la edición. Abre el editor de nuevo."
+                            .into(),
+                    );
+                }
+                save(&meta, &updated, false)?;
             }
         }
         "start" => start(&path, &mut cfg, iso, sessions)?,

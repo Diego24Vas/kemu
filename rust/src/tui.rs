@@ -373,7 +373,7 @@ fn draw_plot(
     width: u16,
     height: usize,
 ) -> io::Result<()> {
-    let plot_width = width.saturating_sub(1);
+    let plot_width = width.saturating_sub(2);
     if plot_width == 0 || height == 0 {
         return Ok(());
     }
@@ -382,15 +382,16 @@ fn draw_plot(
         .enumerate()
     {
         let y = y + row as u16;
-        // Match the dot rows used by the plot so the two ticks mark its true bounds.
-        let axis = match (row == 0, row + 1 == height) {
-            (true, true) => "⣏",
-            (true, false) => "⡏",
-            (false, true) => "⣇",
-            (false, false) => "⡇",
+        // Match both brackets to the dot rows used by the plot.
+        let (left, right) = match (row == 0, row + 1 == height) {
+            (true, true) => ("⣏", "⣹"),
+            (true, false) => ("⡏", "⢹"),
+            (false, true) => ("⣇", "⣸"),
+            (false, false) => ("⡇", "⢸"),
         };
-        label(out, x, y, 1, axis, Color::White)?;
+        label(out, x, y, 1, left, Color::White)?;
         label(out, x + 1, y, plot_width, line, Color::Cyan)?;
+        label(out, x + width - 1, y, 1, right, Color::White)?;
     }
     Ok(())
 }
@@ -503,28 +504,56 @@ fn draw_metrics(
     }
     let charts = machine.charts();
     let charts = &charts[..charts.len().min(limit)];
+    let show_ips = limit > 3;
+    let columns = if show_ips && width >= 64 { 2 } else { 1 };
+    let disk_gap = usize::from(columns == 2 && charts.len() > 3);
+    let chart_rows = (charts.len() + disk_gap).div_ceil(columns);
+    let network_height = 4;
+    let side_by_side = columns == 2 && charts.len() >= 3 && rows > chart_rows * 3;
+    let (y, rows) = if show_ips && !side_by_side {
+        let height = rows.min(network_height);
+        draw_network_card(out, machine, x, y, width, height)?;
+        (y + height as u16, rows - height)
+    } else {
+        (y, rows)
+    };
+    if rows == 0 {
+        return Ok(());
+    }
     if charts.is_empty() {
         return label(out, x, y, width, "Midiendo recursos…", Color::DarkGrey);
     }
-    let columns = if limit > 3 && width >= 64 { 2 } else { 1 };
-    // CPU and RAM share a row. Leave the second slot beside Red free for the disk pair below.
-    let disk_gap = usize::from(columns == 2 && charts.len() > 3);
-    let chart_rows = (charts.len() + disk_gap).div_ceil(columns);
-    let (height, gap) = if rows + 1 >= chart_rows * 6 {
+    let chart_space = rows - usize::from(side_by_side && rows < chart_rows * 4);
+    let (height, gap) = if chart_space + 1 >= chart_rows * 6 {
         (5, 1)
-    } else if rows >= chart_rows * 5 {
+    } else if chart_space >= chart_rows * 5 {
         (5, 0)
-    } else if rows >= chart_rows * 4 {
+    } else if chart_space >= chart_rows * 4 {
         (4, 0)
-    } else if rows >= chart_rows * 3 {
+    } else if chart_space >= chart_rows * 3 {
         (3, 0)
     } else {
         (1, 0)
     };
-    let occupied = (height + gap) * chart_rows - gap;
+    let network_extra = if side_by_side {
+        network_height.saturating_sub(height)
+    } else {
+        0
+    };
+    let occupied = (height + gap) * chart_rows - gap + network_extra;
     let y = y + u16::from(rows > occupied);
     let column_gap = 4;
     let width = (width - (columns as u16 - 1) * column_gap) / columns as u16;
+    if side_by_side {
+        draw_network_card(
+            out,
+            machine,
+            x + width + column_gap,
+            y + (height + gap) as u16,
+            width,
+            height + network_extra,
+        )?;
+    }
     let value_width = charts
         .iter()
         .map(|chart| {
@@ -538,7 +567,7 @@ fn draw_metrics(
         .min(width - 7);
     for (i, chart) in charts.iter().enumerate() {
         let slot = if i >= 3 { i + disk_gap } else { i };
-        let row = slot / columns * (height + gap);
+        let row = slot / columns * (height + gap) + if slot >= 4 { network_extra } else { 0 };
         if row + height > rows {
             break;
         }
@@ -567,6 +596,7 @@ fn draw_ip(
         .network()
         .ips
         .iter()
+        .filter(|ip| ip.is_ipv4())
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
@@ -576,7 +606,7 @@ fn draw_ip(
         y,
         width,
         &format!(
-            "Red · IP: {}",
+            "Red · IPv4: {}",
             if ips.is_empty() {
                 "sin IP detectada"
             } else {
@@ -585,6 +615,64 @@ fn draw_ip(
         ),
         Color::Cyan,
     )
+}
+
+fn draw_network_card(
+    out: &mut impl Write,
+    machine: &session::Machine,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: usize,
+) -> io::Result<()> {
+    panel(
+        out,
+        x,
+        y,
+        width,
+        height as u16,
+        "\u{f0e8} Direcciones de red",
+        Color::Cyan,
+    )?;
+    let network = machine.network();
+    let inner_width = width - 4;
+    let rows = height.saturating_sub(2);
+    for (row, (family, ipv4)) in [("IPv4", true), ("IPv6", false)]
+        .into_iter()
+        .take(rows)
+        .enumerate()
+    {
+        let addresses = network
+            .ips
+            .iter()
+            .filter(|ip| ip.is_ipv4() == ipv4)
+            .map(|ip| match network.prefixes.get(ip) {
+                Some(prefix) if ipv4 && *prefix <= 32 => {
+                    let host_bits = 32 - u32::from(*prefix);
+                    let mask =
+                        std::net::Ipv4Addr::from(u32::MAX.checked_shl(host_bits).unwrap_or(0));
+                    format!("{ip} · máscara {mask}")
+                }
+                Some(prefix) => format!("{ip}/{prefix}"),
+                None => ip.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let addresses = if addresses.is_empty() {
+            "—"
+        } else {
+            &addresses
+        };
+        label(
+            out,
+            x + 2,
+            y + 1 + row as u16,
+            inner_width,
+            &format!("{family} · {addresses}"),
+            Color::Cyan,
+        )?;
+    }
+    Ok(())
 }
 
 fn draw_charts(out: &mut impl Write, machine: &session::Machine, w: u16, h: u16) -> io::Result<()> {
@@ -597,8 +685,7 @@ fn draw_charts(out: &mut impl Write, machine: &session::Machine, w: u16, h: u16)
         "\u{f080} Recursos en vivo",
         Color::DarkBlue,
     )?;
-    draw_ip(out, machine, 2, 3, w - 4)?;
-    draw_metrics(out, machine, 2, 4, w - 4, usize::from(h - 11), 5)?;
+    draw_metrics(out, machine, 2, 3, w - 4, usize::from(h - 10), 5)?;
     Ok(())
 }
 
@@ -702,6 +789,7 @@ fn details(
     machine: Option<&session::Machine>,
     button: usize,
     ports: Option<usize>,
+    port_scroll: &mut usize,
     log_offset: Option<usize>,
     history: &[String],
     status: &str,
@@ -775,10 +863,26 @@ fn details(
         )?;
     }
     if logs {
-        let mut v = machine.map(|m| m.logs()).unwrap_or_default();
-        v.extend_from_slice(history);
+        let mut v = if let Some(machine) = machine {
+            machine.logs()
+        } else if !history.is_empty() {
+            history.to_vec()
+        } else {
+            match session::saved_logs(path) {
+                Ok(lines) => lines,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => vec![format!("No se pudo leer el registro guardado: {e}")],
+            }
+        };
         if v.is_empty() {
-            v.push("Sin registros en esta sesión".into());
+            v.push(
+                if machine.is_some() {
+                    "QEMU activo · esperando mensajes del monitor"
+                } else {
+                    "VM apagada · sin registro guardado. El próximo arranque quedará registrado."
+                }
+                .into(),
+            );
         }
         let wrapped: Vec<_> = v.iter().flat_map(|line| wrap_log(line, w - 4)).collect();
         let offset = log_offset
@@ -790,49 +894,121 @@ fn details(
             label(&mut out, 2, 3 + i as u16, w - 4, line, Color::White)?;
         }
     } else if let Some(offset) = ports {
-        panel(
-            &mut out,
-            0,
-            2,
-            w,
-            body_height,
-            "Puertos TCP en escucha",
-            Color::DarkBlue,
-        )?;
-        match machine.and_then(|m| m.network().ports.as_ref()) {
-            Some(list) if !list.is_empty() => {
-                for (row, port) in list
-                    .iter()
-                    .skip(offset.min(list.len().saturating_sub(rows)))
-                    .take(rows)
-                    .enumerate()
-                {
-                    label(
-                        &mut out,
-                        2,
-                        3 + row as u16,
-                        w - 4,
-                        &format!("TCP  {port}"),
-                        Color::White,
-                    )?;
-                }
-            }
-            data => {
-                label(
-                    &mut out,
-                    2,
-                    3,
-                    w - 4,
-                    if machine.is_none() {
-                        "Máquina apagada"
-                    } else if data.is_some() {
-                        "Sin puertos TCP en escucha"
+        let listeners = machine.and_then(|m| m.network().ports.as_ref());
+        let title = listeners.map_or_else(
+            || "Puertos TCP en escucha".to_owned(),
+            |list| format!("Puertos TCP en escucha · {}", list.len()),
+        );
+        panel(&mut out, 0, 2, w, body_height, &title, Color::DarkBlue)?;
+        let network = machine.map(|m| m.network());
+        let list = listeners.map(Vec::as_slice).unwrap_or_default();
+        let selected = offset.min(list.len().saturating_sub(1));
+        let visible = (rows / 3).max(1);
+        let first = (selected + 1).saturating_sub(visible);
+        let mut lines = Vec::new();
+        if list.is_empty() {
+            let message = if machine.is_none() {
+                "Máquina apagada"
+            } else if listeners.is_none() {
+                "Sin datos del agente invitado"
+            } else {
+                "Sin puertos TCP en escucha"
+            };
+            lines.push((Color::Grey, message.into()));
+        } else {
+            lines.push((
+                Color::Grey,
+                "  PUERTO   SERVICIO   DIRECCIÓN DE ESCUCHA".into(),
+            ));
+            for (index, port) in list.iter().enumerate().skip(first).take(visible) {
+                let service = match port {
+                    22 => "SSH",
+                    25 => "SMTP",
+                    53 => "DNS",
+                    80 => "HTTP",
+                    443 => "HTTPS",
+                    445 => "SMB",
+                    3389 => "RDP",
+                    5355 => "LLMNR",
+                    _ => "—",
+                };
+                let addresses = network
+                    .into_iter()
+                    .flat_map(|n| &n.listeners)
+                    .filter(|l| l.port == *port)
+                    .map(|l| l.address.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mark = if index == selected { "›" } else { " " };
+                lines.push((
+                    if index == selected {
+                        Color::Cyan
                     } else {
-                        "Sin datos del agente invitado"
+                        Color::White
                     },
-                    Color::Grey,
-                )?;
+                    format!(
+                        "{mark} {port:>5}   {service:<8}   {}",
+                        if addresses.is_empty() {
+                            "—"
+                        } else {
+                            &addresses
+                        }
+                    ),
+                ));
             }
+            lines.push((Color::DarkCyan, format!("Proceso · TCP {}", list[selected])));
+            let mut found = false;
+            for listener in network
+                .into_iter()
+                .flat_map(|n| &n.listeners)
+                .filter(|l| l.port == list[selected])
+            {
+                found = true;
+                let pid = listener
+                    .pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "—".into());
+                lines.push((
+                    Color::White,
+                    format!(
+                        "{} · {} · PID {pid} · usuario {}",
+                        listener.address,
+                        listener.process.as_deref().unwrap_or("—"),
+                        listener.user.as_deref().unwrap_or("—")
+                    ),
+                ));
+            }
+            if !found {
+                lines.push((Color::Grey, "Sin datos del proceso".into()));
+            }
+        }
+        lines.push((Color::DarkCyan, "Acceso desde el host · TCP".into()));
+        match network.and_then(|n| n.nat_rules.as_ref()) {
+            Some(rules) if !rules.is_empty() => {
+                lines.extend(rules.iter().map(|s| (Color::White, s.clone())))
+            }
+            Some(_) => lines.push((Color::Grey, "NAT sin reenvíos configurados".into())),
+            None => lines.push((Color::Grey, "Sin información de reenvíos NAT".into())),
+        }
+        lines.push((Color::DarkCyan, "Cambios recientes".into()));
+        if let Some(n) = network.filter(|n| !n.events.is_empty()) {
+            lines.extend(n.events.iter().map(|s| (Color::White, s.clone())));
+        } else {
+            lines.push((Color::Grey, "Sin cambios registrados".into()));
+        }
+        let lines: Vec<_> = lines
+            .into_iter()
+            .flat_map(|(color, text)| {
+                wrap_log(&text, w - 4)
+                    .into_iter()
+                    .map(move |line| (color, line))
+            })
+            .collect();
+        *port_scroll = (*port_scroll).min(lines.len().saturating_sub(rows));
+        for (i, (color, line)) in lines.iter().skip(*port_scroll).take(rows).enumerate() {
+            label(&mut out, 2, 3 + i as u16, w - 4, line, *color)?;
         }
     } else if let Some(m) = machine {
         draw_charts(&mut out, m, w, h)?;
@@ -874,6 +1050,8 @@ fn details(
         w,
         if logs {
             "↑ ↓ desplazar   Esc volver"
+        } else if ports.is_some() {
+            "↑↓ puerto   RePág/AvPág desplazar   ←→ acciones   Esc volver"
         } else {
             "← → Tab seleccionar   Enter activar   l logs   Esc volver"
         },
@@ -890,6 +1068,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     let mut sessions = session::Sessions::new();
     let mut detail = None::<PathBuf>;
     let mut ports = None::<usize>;
+    let mut port_scroll = 0;
     let mut logs = false;
     let mut log_offset: usize = 0;
     let mut button = 0usize;
@@ -913,7 +1092,10 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
         let action = loop {
             sessions.retain(|path, m| {
                 if m.finished() {
-                    archive.insert(path.clone(), m.logs());
+                    archive.insert(
+                        path.clone(),
+                        session::saved_logs(path).unwrap_or_else(|_| m.logs()),
+                    );
                     if disks.get(selected) == Some(path) {
                         status = "Máquina apagada.".into();
                     }
@@ -943,6 +1125,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         sessions.get(path),
                         button,
                         ports,
+                        &mut port_scroll,
                         logs.then_some(log_offset),
                         archive.get(path).map(Vec::as_slice).unwrap_or_default(),
                         &status,
@@ -1008,22 +1191,33 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     }
                     KeyCode::Char('2') => {
                         ports = Some(0);
+                        port_scroll = 0;
+                        continue;
+                    }
+                    KeyCode::PageDown if ports.is_some() => {
+                        port_scroll += usize::from(terminal::size()?.1.saturating_sub(11).max(1));
+                        continue;
+                    }
+                    KeyCode::PageUp if ports.is_some() => {
+                        port_scroll = port_scroll.saturating_sub(usize::from(
+                            terminal::size()?.1.saturating_sub(11).max(1),
+                        ));
                         continue;
                     }
                     KeyCode::Down if ports.is_some() => {
+                        port_scroll = 0;
                         ports = Some(
                             (ports.unwrap() + 1).min(
                                 machine
                                     .and_then(|m| m.network().ports.as_ref())
                                     .map_or(0, Vec::len)
-                                    .saturating_sub(usize::from(
-                                        terminal::size()?.1.saturating_sub(10),
-                                    )),
+                                    .saturating_sub(1),
                             ),
                         );
                         continue;
                     }
                     KeyCode::Up if ports.is_some() => {
+                        port_scroll = 0;
                         ports = ports.map(|n| n.saturating_sub(1));
                         continue;
                     }
@@ -1587,6 +1781,22 @@ pub(super) struct Creation {
     pub size: Option<u32>,
 }
 
+fn setting_icon(name: &str) -> &'static str {
+    match name {
+        "Nombre" => "",
+        "Sistema invitado" => "",
+        "RAM" => "",
+        "vCPU" => "",
+        "Red" => "",
+        "Interfaz puente" => "",
+        "Disco (GiB)" => "",
+        "Firmware" => "",
+        "Secure Boot" => "",
+        "TPM 2.0" => "",
+        _ => "",
+    }
+}
+
 pub(super) fn creation_form(
     image: Option<&Path>,
     directory: &Path,
@@ -1735,7 +1945,11 @@ pub(super) fn creation_form(
                     2,
                     7 + row as u16,
                     w - 4,
-                    &format!("{prefix} {:label_width$} {display}{suffix}", names[i]),
+                    &format!(
+                        "{prefix} {} {:label_width$} {display}{suffix}",
+                        setting_icon(names[i]),
+                        names[i]
+                    ),
                     if active { Color::Yellow } else { Color::White },
                 )?;
             }
@@ -1900,6 +2114,350 @@ pub(super) fn creation_form(
                 }
             }
             _ => (),
+        }
+    }
+}
+
+pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<serde_json::Value>> {
+    let _screen = Screen::enter()?;
+    let names = [
+        "RAM",
+        "vCPU",
+        "Red",
+        "Interfaz puente",
+        "Sistema invitado",
+        "Firmware",
+        "Secure Boot",
+        "TPM 2.0",
+        "Nombre",
+        "Disco (GiB)",
+    ];
+    let guests: Vec<_> = guest::OPTIONS.iter().map(|item| item.name).collect();
+    let hw = &cfg["hardware"];
+    if !hw.is_null() && !hw.is_object() {
+        return Err("Configuración de hardware inválida".into());
+    }
+    let toggle = |key: &str| {
+        if hw[key].as_bool().unwrap_or(false) {
+            "Sí"
+        } else {
+            "No"
+        }
+    };
+    let original = [
+        cfg["ram"].as_str().unwrap_or("2G").into(),
+        match &cfg["cpu"] {
+            serde_json::Value::Number(n) => n.to_string(),
+            v => v.as_str().unwrap_or("2").into(),
+        },
+        cfg["tipo_conexion"].as_str().unwrap_or("NAT").into(),
+        cfg["nombre_bridge"].as_str().unwrap_or("br0").into(),
+        guest::configured(cfg, path).name.into(),
+        if hw["uefi"] == true { "UEFI" } else { "BIOS" }.into(),
+        toggle("secure_boot").into(),
+        toggle("tpm2").into(),
+        path.file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        vm::disk_info(path)
+            .ok()
+            .and_then(|info| info["virtual-size"].as_u64())
+            .map(|bytes| format!("{}", bytes as f64 / 1073741824.0))
+            .unwrap_or_else(|| "—".into()),
+    ];
+    let mut draft = original.clone();
+    let mut cursor = 1usize;
+    let mut replace = true;
+    let mut review = false;
+    let mut message = "";
+    loop {
+        let order = [8, 4, 0, 1, 2, 3, 9, 5, 6, 7];
+        let locked = |i| match i {
+            8 | 9 => Some("solo lectura"),
+            3 if !draft[2].contains("Bridge") => Some("requiere Bridge"),
+            6 if draft[5] != "UEFI" => Some("requiere UEFI"),
+            7 if !cfg!(target_os = "linux") => Some("requiere Linux"),
+            _ => None,
+        };
+        let fields: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|&i| locked(i).is_none())
+            .collect();
+        cursor = cursor.min(fields.len());
+        let field = fields.get(cursor).copied();
+        let changes: Vec<_> = (0..names.len())
+            .filter(|&i| draft[i] != original[i])
+            .collect();
+        let (w, h) = terminal::size()?;
+        let mut out = io::stdout().lock();
+        queue!(out, Clear(ClearType::All))?;
+        let fits = w >= 38 && h >= 14 && (!review || usize::from(h - 8) >= changes.len());
+        if fits {
+            label(
+                &mut out,
+                0,
+                0,
+                w,
+                &format!(
+                    "KEMU  ◆  Editar VM  /  {}",
+                    path.file_stem().unwrap_or_default().to_string_lossy()
+                ),
+                Color::Cyan,
+            )?;
+            let top = if review { 2 } else { 6 };
+            let rows = usize::from(h - top - 6).min(order.len());
+            if !review {
+                panel(&mut out, 0, 2, w, 4, " Almacenamiento", Color::DarkCyan)?;
+                label(
+                    &mut out,
+                    2,
+                    3,
+                    w - 4,
+                    &format!(
+                        " {}",
+                        cfg["installation_iso"]
+                            .as_str()
+                            .unwrap_or("Sin ISO asociada")
+                    ),
+                    Color::Grey,
+                )?;
+                label(
+                    &mut out,
+                    2,
+                    4,
+                    w - 4,
+                    &format!(" {}", path.display()),
+                    Color::White,
+                )?;
+            }
+            let title = if review {
+                " Revisar cambios"
+            } else {
+                " Configuración"
+            };
+            panel(&mut out, 0, top, w, rows as u16 + 2, title, Color::DarkBlue)?;
+            if review {
+                for (row, &i) in changes.iter().take(rows).enumerate() {
+                    label(
+                        &mut out,
+                        2,
+                        3 + row as u16,
+                        w - 4,
+                        &format!(
+                            "{} {}   {} → {}",
+                            setting_icon(names[i]),
+                            names[i],
+                            original[i],
+                            draft[i]
+                        ),
+                        Color::White,
+                    )?;
+                }
+            } else {
+                let position = field
+                    .and_then(|i| order.iter().position(|&n| n == i))
+                    .unwrap_or(order.len() - 1);
+                let first = (position + 1).saturating_sub(rows);
+                for (row, &i) in order.iter().skip(first).take(rows).enumerate() {
+                    let active = field == Some(i);
+                    let mark = if active { "›" } else { " " };
+                    let lock = locked(i);
+                    let suffix = if let Some(reason) = lock {
+                        format!("  · {reason}")
+                    } else if matches!(i, 2 | 4 | 5 | 6 | 7) {
+                        "  ‹ ›".into()
+                    } else {
+                        String::new()
+                    };
+                    let changed = if changes.contains(&i) { " *" } else { "" };
+                    let icon = if i == 4 {
+                        guests
+                            .iter()
+                            .position(|&name| name == draft[4])
+                            .map(|n| guest::OPTIONS[n].icon)
+                            .unwrap_or(setting_icon(names[i]))
+                    } else {
+                        setting_icon(names[i])
+                    };
+                    let state = if lock.is_some() { "" } else { mark };
+                    label(
+                        &mut out,
+                        2,
+                        top + 1 + row as u16,
+                        w - 4,
+                        &format!(
+                            "{state} {icon} {:<16} {}{changed}{suffix}",
+                            names[i], draft[i]
+                        ),
+                        if active {
+                            Color::Yellow
+                        } else if lock.is_some() {
+                            Color::DarkGrey
+                        } else {
+                            Color::White
+                        },
+                    )?;
+                }
+            }
+            label(
+                &mut out,
+                1,
+                h - 4,
+                w - 2,
+                if review {
+                    "[ Guardar cambios ]"
+                } else {
+                    "[ Revisar cambios ]"
+                },
+                if review || field.is_none() {
+                    Color::Yellow
+                } else {
+                    Color::Cyan
+                },
+            )?;
+            let hint = if !message.is_empty() {
+                message
+            } else if review && changes.iter().any(|i| *i >= 4) {
+                "Cambiar el sistema o el firmware puede afectar el arranque."
+            } else if field == Some(0) {
+                "RAM: 2G equivale a 2 GiB. También puedes escribir 512M."
+            } else if matches!(field, Some(1 | 3)) {
+                "Escribe para reemplazar el valor actual."
+            } else {
+                ""
+            };
+            label(&mut out, 1, h - 3, w - 2, hint, Color::Yellow)?;
+            label(
+                &mut out,
+                1,
+                h - 1,
+                w - 2,
+                if review {
+                    "Enter guardar   Esc volver"
+                } else {
+                    "↑↓ campo   ←→ opción   F2 revisar   Esc cancelar"
+                },
+                Color::Cyan,
+            )?;
+        } else {
+            label(
+                &mut out,
+                0,
+                0,
+                w,
+                "Amplía la terminal · Esc cancelar",
+                Color::Yellow,
+            )?;
+        }
+        out.flush()?;
+        drop(out);
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        if key.code == KeyCode::Esc {
+            if review {
+                review = false;
+                continue;
+            }
+            return Ok(None);
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(None);
+        }
+        if !fits {
+            continue;
+        }
+        if review {
+            if key.code != KeyCode::Enter || key.kind == KeyEventKind::Repeat {
+                continue;
+            }
+            let mut updated = cfg.clone();
+            for i in changes {
+                match i {
+                    0 => updated["ram"] = vm::normalize_ram(&draft[0]).unwrap().into(),
+                    1 => updated["cpu"] = draft[1].clone().into(),
+                    2 => updated["tipo_conexion"] = draft[2].clone().into(),
+                    3 => updated["nombre_bridge"] = draft[3].trim().into(),
+                    4 => guest::OPTIONS
+                        .iter()
+                        .find(|g| g.name == draft[4])
+                        .unwrap()
+                        .save(&mut updated),
+                    5 => updated["hardware"]["uefi"] = (draft[5] == "UEFI").into(),
+                    6 => updated["hardware"]["secure_boot"] = (draft[6] == "Sí").into(),
+                    7 => updated["hardware"]["tpm2"] = (draft[7] == "Sí").into(),
+                    _ => unreachable!(),
+                }
+            }
+            return Ok(Some(updated));
+        }
+        let choices: &[&str] = match field {
+            Some(2) => &["NAT", "Bridge", "Ninguna"],
+            Some(4) => &guests,
+            Some(5) => &["BIOS", "UEFI"],
+            Some(6 | 7) => &["No", "Sí"],
+            _ => &[],
+        };
+        message = "";
+        match key.code {
+            KeyCode::F(2) | KeyCode::Enter if field.is_none() || key.code == KeyCode::F(2) => {
+                message = if changes.is_empty() {
+                    "No hay cambios para guardar."
+                } else if vm::normalize_ram(&draft[0]).is_none() {
+                    "RAM inválida. Ejemplos: 2G, 512M."
+                } else if draft[1].parse::<u32>().unwrap_or(0) == 0 {
+                    "vCPU debe ser un entero positivo."
+                } else if draft[2].contains("Bridge")
+                    && (draft[3].trim().is_empty() || draft[3].contains(','))
+                {
+                    "Indica una interfaz puente válida."
+                } else {
+                    review = true;
+                    ""
+                };
+            }
+            KeyCode::Down | KeyCode::Tab | KeyCode::Enter => {
+                cursor = (cursor + 1) % (fields.len() + 1);
+                replace = true;
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                cursor = (cursor + fields.len()) % (fields.len() + 1);
+                replace = true;
+            }
+            KeyCode::Left | KeyCode::Right if !choices.is_empty() => {
+                let i = field.unwrap();
+                let current = choices.iter().position(|&v| v == draft[i]).unwrap_or(0);
+                let step = if key.code == KeyCode::Right {
+                    1
+                } else {
+                    choices.len() - 1
+                };
+                draft[i] = choices[(current + step) % choices.len()].into();
+                if i == 5 && draft[5] == "BIOS" {
+                    draft[6] = "No".into();
+                }
+            }
+            KeyCode::Backspace if choices.is_empty() => {
+                if let Some(i) = field {
+                    draft[i].pop();
+                    replace = false;
+                }
+            }
+            KeyCode::Char(c) if choices.is_empty() && !c.is_control() => {
+                if let Some(i) = field {
+                    if replace {
+                        draft[i].clear();
+                        replace = false;
+                    }
+                    draft[i].push(c);
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -12,6 +12,7 @@ use std::{
 };
 
 #[derive(Default, Serialize, Deserialize, Clone, Copy)]
+#[serde(default)]
 pub struct Hardware {
     pub uefi: bool,
     pub secure_boot: bool,
@@ -238,9 +239,29 @@ pub fn worker(disk: &Path, start: &Path) -> io::Result<()> {
     result
 }
 
+pub fn saved_logs(disk: &Path) -> io::Result<Vec<String>> {
+    let dir = runtime::disk_state_dir(disk)?;
+    // An interrupted supervisor can leave its last live snapshot on disk.
+    if let Ok(snapshot) = read_json::<Snapshot>(&dir.join("state.json")) {
+        return Ok(snapshot.logs);
+    }
+    read_json(&dir.join("last-log.json"))
+}
+
 fn supervise(disk: &Path, start: &Path) -> io::Result<()> {
     let lock = runtime::lock_disk(disk)?;
     let directory = runtime::disk_state_dir(disk)?;
+    let result = run_session(&directory, start, lock.try_clone()?);
+    if let Err(error) = &result {
+        write_json(
+            &directory.join("last-log.json"),
+            &vec![format!("Error de sesión: {error}")],
+        )?;
+    }
+    result
+}
+
+fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
     let state = directory.join("state.json");
     match fs::remove_file(&state) {
         Ok(()) => {}
@@ -249,6 +270,20 @@ fn supervise(disk: &Path, start: &Path) -> io::Result<()> {
     }
     let launch: Launch = read_json(&start.join("launch.json"))?;
     let mut cmd = Command::new(launch.program);
+    let nat_rules = launch
+        .args
+        .windows(2)
+        .find(|pair| pair[0] == "-netdev" && pair[1].to_string_lossy().starts_with("user,"))
+        .map(|pair| {
+            pair[1]
+                .to_string_lossy()
+                .split(',')
+                .filter_map(|opt| {
+                    let (host, port) = opt.strip_prefix("hostfwd=tcp:")?.split_once("-:")?;
+                    Some(format!("{host} → VM:{port}"))
+                })
+                .collect::<Vec<_>>()
+        });
     cmd.args(launch.args);
     let network = std::sync::Arc::new(std::sync::Mutex::new(crate::network::Network::default()));
     #[cfg(unix)]
@@ -276,6 +311,7 @@ fn supervise(disk: &Path, start: &Path) -> io::Result<()> {
     let id = start.file_name().unwrap().to_os_string();
     let publish = |qemu: &runtime::Qemu| {
         let mut network = network.lock().unwrap().clone();
+        network.nat_rules.clone_from(&nat_rules);
         if network.ips.is_empty() {
             network.ips = qemu.metrics.guest_ips();
         }
@@ -312,7 +348,8 @@ fn supervise(disk: &Path, start: &Path) -> io::Result<()> {
         }
         Ok(())
     })();
-    let _ = fs::remove_file(&state);
+    write_json(&directory.join("last-log.json"), &qemu.logs())?;
+    fs::remove_file(&state)?;
     result
 }
 
@@ -341,4 +378,58 @@ fn handle_controls(directory: &Path, id: &OsString, qemu: &mut runtime::Qemu) ->
         let _ = write_json(&entry.path().join("response.json"), &result);
     }
     changed
+}
+
+#[test]
+#[ignore = "requiere qemu-system-x86_64 y sockets locales"]
+fn preserves_final_logs_and_launch_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = tmp.path().join("test.qcow2");
+    let dir = runtime::disk_state_dir(&disk).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let start = tempfile::tempdir_in(dir).unwrap();
+    let mut launch = Launch {
+        windows_guest: false,
+        hardware: Hardware::default(),
+        program: "qemu-system-x86_64".into(),
+        args: [
+            "-accel",
+            "tcg",
+            "-display",
+            "none",
+            "-nodefaults",
+            "-m",
+            "128M",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect(),
+        booted_with_iso: false,
+        ram: "128M".into(),
+        vcpus: 1,
+    };
+    write_json(&start.path().join("launch.json"), &launch).unwrap();
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| supervise(&disk, start.path()));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut machine = loop {
+            if let Some(m) = Machine::connect(&disk) {
+                break m;
+            }
+            assert!(Instant::now() < deadline && !handle.is_finished());
+            thread::sleep(Duration::from_millis(40));
+        };
+        machine.control("quit").unwrap();
+        handle.join().unwrap().unwrap();
+    });
+    assert!(
+        saved_logs(&disk)
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("QEMU finalizó"))
+    );
+    launch.program = "kemu-missing-test-executable".into();
+    write_json(&start.path().join("launch.json"), &launch).unwrap();
+    assert!(supervise(&disk, start.path()).is_err());
+    assert!(saved_logs(&disk).unwrap()[0].contains("Error de sesión"));
 }

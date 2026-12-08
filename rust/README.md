@@ -46,3 +46,12 @@ Para la lista de puertos, el agente debe permitir guest-exec y guest-exec-status
 Linux usa ss y Windows usa PowerShell. El canal se crea al arrancar la VM en
 un host Unix. Si ya estaba encendida antes de actualizar Kemu, apágala e
 iníciala de nuevo para agregar el canal.
+
+En Puertos, ↑ y ↓ seleccionan el puerto. RePág y AvPág recorren los detalles.
+El agente consulta las escuchas TCP cada cinco segundos. Los últimos 32 cambios
+se conservan durante la sesión de la VM y se muestran con hora UTC.
+
+Para reenviar un puerto TCP con NAT, añade al JSON de la VM, por ejemplo,
+`"reenvios_tcp": [{"host": "127.0.0.1:2222", "guest_port": 22}]`.
+Al volver a iniciar la VM, QEMU aplica la regla y Puertos muestra el acceso
+desde el host. La dirección 127.0.0.1 limita ese acceso al propio host.

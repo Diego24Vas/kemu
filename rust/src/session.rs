@@ -207,6 +207,11 @@ impl Machine {
     pub fn network(&self) -> &crate::network::Network {
         &self.snapshot.network
     }
+
+    pub fn network_mac(&self) -> Option<String> {
+        let cfg = vm::read_config(&self.disk.with_extension("json")).ok()?;
+        vm::network_mac(&self.disk, &cfg).ok().flatten()
+    }
     pub fn charts(&self) -> &[Chart] {
         &self.snapshot.charts
     }
@@ -271,7 +276,15 @@ pub fn saved_logs(disk: &Path) -> io::Result<Vec<String>> {
 fn supervise(disk: &Path, start: &Path) -> io::Result<()> {
     let lock = runtime::lock_disk(disk)?;
     let directory = runtime::disk_state_dir(disk)?;
+    record(&directory, "Inicio solicitado");
     let result = run_session(&directory, start, lock.try_clone()?);
+    record(
+        &directory,
+        &match &result {
+            Ok(()) => "Sesión terminada".into(),
+            Err(e) => format!("Error de sesión: {e}"),
+        },
+    );
     if let Err(error) = &result {
         write_json(
             &directory.join("last-log.json"),
@@ -299,8 +312,9 @@ fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
                 .to_string_lossy()
                 .split(',')
                 .filter_map(|opt| {
-                    let (host, port) = opt.strip_prefix("hostfwd=tcp:")?.split_once("-:")?;
-                    Some(format!("{host} → VM:{port}"))
+                    let (proto, rule) = opt.strip_prefix("hostfwd=")?.split_once(':')?;
+                    let (host, port) = rule.split_once("-:")?;
+                    Some(format!("{} {host} → VM:{port}", proto.to_uppercase()))
                 })
                 .collect::<Vec<_>>()
         });
@@ -360,6 +374,7 @@ fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
     };
     let result = (|| {
         publish(&qemu)?;
+        record(directory, "VM iniciada");
         // The UI may have closed before QEMU finished starting.
         let _ = write_json(&start.join("ready.json"), &Ok::<_, String>(()));
         let mut last_sample = Instant::now();
@@ -404,6 +419,20 @@ fn handle_controls(directory: &Path, id: &OsString, qemu: &mut runtime::Qemu) ->
         } else {
             Err("La sesión de la VM ha cambiado".into())
         };
+        if result.is_ok() {
+            record(
+                directory,
+                match control.action.as_str() {
+                    "shutdown" => "Apagado solicitado",
+                    "quit" => "Apagado forzado solicitado",
+                    "reset" => "Reinicio solicitado",
+                    "pause" | "stop" if qemu.paused => "VM pausada",
+                    "pause" => "VM reanudada",
+                    "resume" => "Reanudación solicitada",
+                    other => other,
+                },
+            );
+        }
         let _ = write_json(&entry.path().join("response.json"), &result);
     }
     changed
@@ -462,4 +491,57 @@ fn preserves_final_logs_and_launch_errors() {
     write_json(&start.path().join("launch.json"), &launch).unwrap();
     assert!(supervise(&disk, start.path()).is_err());
     assert!(saved_logs(&disk).unwrap()[0].contains("Error de sesión"));
+}
+
+pub fn history(directory: &Path) -> io::Result<Vec<String>> {
+    match read_json(&directory.join("history.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    }
+}
+
+fn record(directory: &Path, event: &str) {
+    let persist = || -> io::Result<()> {
+        private_dir(directory)?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("history.lock"))?;
+        lock.lock()?;
+        let mut events = history(directory)?;
+        events.push(format!(
+            "{} · {}",
+            jiff::Timestamp::now(),
+            event
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect::<String>()
+        ));
+        events.drain(..events.len().saturating_sub(64));
+        write_json(&directory.join("history.json"), &events)
+    };
+    if let Err(e) = persist() {
+        eprintln!("No se pudo guardar el historial: {e}");
+    }
+}
+
+pub fn record_disk(disk: &Path, event: &str) {
+    if let Ok(directory) = runtime::disk_state_dir(disk) {
+        record(&directory, event);
+    }
+}
+
+#[test]
+fn keeps_last_64_history_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..67 {
+        record(dir.path(), &format!("evento {i}"));
+    }
+    let entries = history(dir.path()).unwrap();
+    assert_eq!(entries.len(), 64);
+    assert!(entries.first().unwrap().ends_with("evento 3"));
+    assert!(entries.last().unwrap().ends_with("evento 66"));
 }

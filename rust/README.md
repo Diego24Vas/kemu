@@ -33,9 +33,11 @@ cerrar la terminal. Al volver a abrir Kemu, el inventario recupera su estado y
 permite controlarlas.
 
 Enter abre los detalles de la VM. Tab y las flechas horizontales recorren los botones.
-Enter activa el botón seleccionado. L (minúscula) abre los logs de QEMU y Esc vuelve.
+Enter activa el botón seleccionado. **l** abre los logs de QEMU y Esc vuelve.
 Las gráficas muestran CPU del proceso respecto a las vCPU asignadas, RAM
-residente y tráfico total de su interfaz virtual.
+residente y tráfico total de su interfaz virtual. En la esquina superior derecha,
+**Host** muestra el porcentaje de uso de la CPU y la RAM del equipo que ejecuta Kemu.
+Las vistas interactivas actualizan estos indicadores cada segundo.
 
 En los detalles, 1 abre Recursos y 2 abre Puertos. La IP y los puertos TCP
 en escucha se consultan mediante QEMU Guest Agent. Kemu también puede
@@ -57,9 +59,9 @@ En Puertos, ↑ y ↓ seleccionan el puerto. RePág y AvPág recorren los detall
 El agente consulta las escuchas TCP cada cinco segundos. Los últimos 32 cambios
 se conservan durante la sesión de la VM y se muestran con hora UTC.
 
-Para configurar reenvíos TCP, apaga la VM, abre sus detalles con Enter y pulsa
+Para configurar reenvíos TCP y UDP, apaga la VM, abre sus detalles con Enter y pulsa
 **2** para ir a Puertos. Pulsa **n** para abrir el editor NAT. Completa el
-formulario y pulsa Enter en el puerto invitado o en **Agregar regla**. Por
+formulario, elige TCP o UDP con ← y → en **Protocolo** y pulsa Enter en **Agregar regla**. Por
 ejemplo, `127.0.0.1:2222` como dirección del host y `22` como puerto invitado
 permiten acceder al puerto TCP 22 desde el propio host.
 
@@ -90,7 +92,7 @@ kemu export mi-vm /ruta/copias/mi-vm
 kemu restore /ruta/copias/mi-vm /ruta/volumen
 ```
 
-Al omitir el último argumento se usa el volumen configurado. Si eliges otro volumen, selecciónalo en Ubicaciones para ver la VM en el inventario.
+Al omitir el último argumento se usa el volumen configurado. Si eliges otro volumen, Kemu lo registra en el inventario.
 
 ## Almacenamiento
 
@@ -98,4 +100,18 @@ En los detalles de la VM, selecciona **Almacenamiento** para consultar la capaci
 
 ## Clonar una VM
 
-Con la VM apagada, abre sus detalles, selecciona **Clonar** e indica un nombre nuevo. El clon aparece en el volumen configurado con un disco QCOW2 independiente, sus snapshots, configuración y estado persistente de hardware. El nombre determina una MAC distinta. Los reenvíos TCP se muestran antes de clonar y se omiten en el clon para que la original conserve sus puertos. Puedes asignarle otros desde **Puertos**.
+Con la VM apagada, abre sus detalles, selecciona **Clonar** e indica un nombre nuevo. El clon aparece en el volumen configurado con un disco QCOW2 independiente, sus snapshots, configuración y estado persistente de hardware. El nombre determina una MAC distinta. Los reenvíos NAT se muestran antes de clonar y se omiten en el clon para que la original conserve sus puertos. Puedes asignarle otros desde **Puertos**.
+
+## Verificar y recuperar copias
+
+Pulsa **v** en el inventario o ejecuta `kemu verify CARPETA [VOLUMEN]`. El informe muestra por separado la integridad del manifiesto, el disco y los archivos de hardware, la disponibilidad del destino y los requisitos de arranque del host. En el destino se comprueban colisiones de nombre, espacio disponible y creación de archivos y enlaces mediante una carpeta temporal. La comprobación de arranque consulta las dependencias y el medio de instalación sin encender la VM. Si alguna comprobación falla o queda pendiente, la CLI devuelve un código de salida distinto de cero.
+
+Las exportaciones nuevas incluyen sumas SHA-256. En Linux se requiere `sha256sum` y en Windows se usa Windows PowerShell. La restauración comprueba el contenido preparado antes de publicar la VM. Las copias de versión 1 siguen siendo restaurables y la verificación indica que carecen de sumas de origen.
+
+La TUI exporta, verifica, restaura o clona en segundo plano, con una operación de copia a la vez. Puedes navegar por el inventario y consultar otras VMs. El contador de MiB incluye las pasadas de copia y cálculo de sumas. Pulsa **t** para leer el último resultado. Espera a que termine la operación antes de cerrar Kemu.
+
+## Volúmenes, diagnóstico e historial
+
+En **u → Ubicaciones → Administrar volúmenes registrados** puedes registrar una carpeta con un alias, elegir el destino predeterminado o retirar un volumen del inventario. Las carpetas desconectadas conservan su registro. El inventario reúne las VMs de los volúmenes disponibles e indica su procedencia. Una restauración por CLI a otro volumen lo registra automáticamente. Usa la ruta absoluta del QCOW2 cuando dos máquinas tengan el mismo nombre.
+
+Pulsa **o** desde el inventario o los detalles para consultar el diagnóstico de la VM seleccionada. La CLI admite `kemu doctor [VM] --json`. Desde los detalles, **h** muestra el historial. También puedes ejecutar `kemu history VM`. Kemu conserva los últimos 64 eventos por VM, con fecha UTC, entre sesiones. Una solicitud de apagado y el fin de la sesión aparecen como eventos distintos.

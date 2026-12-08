@@ -109,11 +109,13 @@ fn grow_disk(path: &Path, target: u64) -> Result<()> {
             .arg(target.to_string()),
         "Ampliando disco",
         false,
-    )
+    )?;
+    session::record_disk(path, &format!("Disco ampliado a {target} bytes"));
+    Ok(())
 }
 
 #[cfg(unix)]
-fn host_free_space(path: &Path) -> io::Result<u64> {
+pub(super) fn host_free_space(path: &Path) -> io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -126,7 +128,7 @@ fn host_free_space(path: &Path) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
-fn host_free_space(path: &Path) -> io::Result<u64> {
+pub(super) fn host_free_space(path: &Path) -> io::Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -265,7 +267,19 @@ pub(super) fn change_snapshot(path: &Path, action: SnapshotAction<'_>) -> Result
             .arg(path),
         title,
         false,
-    )
+    )?;
+    session::record_disk(
+        path,
+        &format!(
+            "Snapshot {} · {target}",
+            match flag {
+                "-a" => "restaurado",
+                "-c" => "creado",
+                _ => "eliminado",
+            }
+        ),
+    );
+    Ok(())
 }
 
 pub(super) fn hardware_config(cfg: &Value) -> Result<session::Hardware> {
@@ -282,14 +296,11 @@ struct DiskExtent {
 }
 
 fn disk_is_empty(path: &Path) -> Result<bool> {
-    let output = tui::run_with_progress(
-        Command::new("qemu-img")
-            .args(["map", "-f", "qcow2", "--output=json"])
-            .arg(path),
-        "Comprobando el disco",
-        false,
-    )
-    .map_err(|error| format!("No se pudo comprobar el disco con qemu-img: {error}"))?;
+    let output = Command::new("qemu-img")
+        .args(["map", "-f", "qcow2", "--output=json", "--"])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("No se pudo comprobar el disco con qemu-img: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "No se pudo leer {}: {}",
@@ -372,7 +383,11 @@ pub(super) fn prepare_guest_agent(
     Ok(Some(seed))
 }
 
-fn boot_iso(path: &Path, cfg: &Value, requested: Option<&Path>) -> Result<Option<PathBuf>> {
+pub(super) fn boot_iso(
+    path: &Path,
+    cfg: &Value,
+    requested: Option<&Path>,
+) -> Result<Option<PathBuf>> {
     let image = if let Some(image) = requested {
         image.canonicalize()?
     } else if !disk_is_empty(path)? {
@@ -392,7 +407,10 @@ pub(super) fn inventory(home: &Path, p: &Preferences) -> Result<Vec<PathBuf>> {
         home.join("kemu/linux"),
         home.join("kemu/windows"),
         p.volume_dir.clone(),
-    ] {
+    ]
+    .into_iter()
+    .chain(p.volumes.keys().cloned())
+    {
         if !dir.exists() {
             continue;
         }
@@ -419,21 +437,46 @@ fn save(path: &Path, cfg: &Value, new: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Protocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(super) struct NatRule {
+    #[serde(default)]
+    pub protocol: Protocol,
     pub host: std::net::SocketAddrV4,
     pub guest_port: u16,
 }
 
 impl std::fmt::Display for NatRule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} → invitado TCP {}", self.host, self.guest_port)
+        write!(
+            f,
+            "{} → invitado {} {}",
+            self.host,
+            self.protocol.as_str().to_uppercase(),
+            self.guest_port
+        )
     }
 }
 
 pub(super) fn nat_rules(cfg: &Value) -> Result<Vec<NatRule>> {
     Ok(cfg
-        .get("reenvios_tcp")
+        .get("reenvios_nat")
+        .or_else(|| cfg.get("reenvios_tcp"))
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?
         .unwrap_or_default())
@@ -442,6 +485,18 @@ pub(super) fn nat_rules(cfg: &Value) -> Result<Vec<NatRule>> {
 pub(super) fn uses_nat(cfg: &Value) -> bool {
     let net = cfg["tipo_conexion"].as_str().unwrap_or("NAT");
     !net.contains("Ninguna") && !net.contains("Bridge")
+}
+
+pub(super) fn network_mac(path: &Path, cfg: &Value) -> Result<Option<String>> {
+    let net = cfg["tipo_conexion"].as_str().unwrap_or("NAT");
+    if net.contains("Ninguna") {
+        return Ok(None);
+    }
+    let name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .ok_or("Nombre inválido")?;
+    Ok(Some(crate::mac::address(name)))
 }
 
 pub(super) fn read_config(meta: &Path) -> Result<Value> {
@@ -460,7 +515,9 @@ pub(super) fn save_config_edit(path: &Path, original: &Value, updated: &Value) -
     if read_config(&meta)? != *original {
         return Err("La configuración cambió durante la edición. Abre el editor de nuevo.".into());
     }
-    save(&meta, updated, false)
+    save(&meta, updated, false)?;
+    session::record_disk(path, "Configuración actualizada");
+    Ok(())
 }
 
 // Bare numbers from the Rust wizard represent GiB. Python required a suffix.
@@ -511,7 +568,7 @@ fn accelerator_available(exe: &str, accel: &str) -> Result<bool> {
                 .is_ok()))
 }
 
-fn tool_version(name: &str) -> Result<()> {
+pub(super) fn tool_version(name: &str) -> Result<()> {
     let output = Command::new(name)
         .arg("--version")
         .output()
@@ -522,74 +579,107 @@ fn tool_version(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn doctor(path: Option<&Path>) -> Result<()> {
-    let mut failed = false;
-    let mut check = |name: &str, result: Result<()>| match result {
-        Ok(()) => println!("[OK] {name}"),
-        Err(error) => {
-            failed = true;
-            println!("[ERROR] {name}: {error}");
-        }
+pub(super) fn diagnose(path: Option<&Path>) -> Vec<Value> {
+    let mut rows = Vec::new();
+    let mut add = |name: &str, state: &str, detail: String| {
+        rows.push(json!({"check":name,"state":state,"detail":detail}))
     };
-    for tool in ["qemu-system-x86_64", "qemu-img"] {
-        check(tool, tool_version(tool));
-    }
-    let accel = if cfg!(windows) { "whpx" } else { "kvm" };
-    match accelerator_available("qemu-system-x86_64", accel) {
-        Ok(true) => println!("[OK] Aceleración {accel}"),
-        Ok(false) => {
-            println!("[AVISO] Revisa el acceso a {accel}. Kemu puede ofrecer emulación lenta.")
-        }
-        Err(e) => check("Aceleración", Err(e)),
-    }
-    if let Some(path) = path {
-        let cfg = read_config(&path.with_extension("json"))?;
-        let hw = hardware_config(&cfg)?;
-        let running = runtime::disk_locked(path)?;
-        check(
-            "Disco QCOW2",
-            (|| {
-                fs::OpenOptions::new()
-                    .read(true)
-                    .write(!running)
-                    .open(path)?;
-                if read_disk_info(path, running)?["format"] != "qcow2" {
-                    return Err("Se requiere un disco QCOW2.".into());
+    let result = (|| -> Result<()> {
+        macro_rules! check {
+            ($name:expr,$result:expr $(,)?) => {
+                match $result as Result<()> {
+                    Ok(()) => add($name, "OK", String::new()),
+                    Err(e) => add($name, "ERROR", e.to_string()),
                 }
-                Ok(())
-            })(),
-        );
-        if !running {
-            check(
-                "Medio de arranque",
-                boot_iso(path, &cfg, None).and_then(|iso| {
-                    if let Some(image) = iso {
-                        fs::File::open(image)?;
+            };
+        }
+        for tool in ["qemu-system-x86_64", "qemu-img"] {
+            check!(tool, tool_version(tool));
+        }
+        let accel = if cfg!(windows) { "whpx" } else { "kvm" };
+        match accelerator_available("qemu-system-x86_64", accel) {
+            Ok(true) => add("Aceleración", "OK", accel.into()),
+            Ok(false) => add(
+                "Aceleración",
+                "AVISO",
+                format!("Revisa el acceso a {accel}. Kemu puede ofrecer emulación lenta."),
+            ),
+            Err(e) => check!("Aceleración", Err(e)),
+        }
+        if let Some(path) = path {
+            let cfg = read_config(&path.with_extension("json"))?;
+            let hw = hardware_config(&cfg)?;
+            let running = runtime::disk_locked(path)?;
+            check!(
+                "Disco QCOW2",
+                (|| {
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .write(!running)
+                        .open(path)?;
+                    if read_disk_info(path, running)?["format"] != "qcow2" {
+                        return Err("Se requiere un disco QCOW2.".into());
                     }
                     Ok(())
-                }),
+                })(),
             );
-        } else {
-            println!("[AVISO] Apaga la VM para comprobar el medio de arranque.");
+            if !running {
+                check!(
+                    "Medio de arranque",
+                    boot_iso(path, &cfg, None).and_then(|iso| {
+                        if let Some(image) = iso {
+                            fs::File::open(image)?;
+                        }
+                        Ok(())
+                    }),
+                );
+            } else {
+                add(
+                    "Medio de arranque",
+                    "AVISO",
+                    "Apaga la VM para comprobar el medio.".into(),
+                );
+            }
+            if hw.secure_boot && !hw.uefi {
+                check!("Secure Boot", Err("Activa UEFI.".into()));
+            }
+            if hw.uefi {
+                check!(
+                    "Firmware UEFI",
+                    hardware::check_firmware(
+                        &runtime::disk_state_dir(path)?.join("hardware"),
+                        hw.secure_boot,
+                    )
+                    .map_err(Into::into),
+                );
+            }
+            if hw.tpm2 {
+                check!("TPM 2.0 (swtpm)", tool_version("swtpm"));
+            }
         }
-        if hw.secure_boot && !hw.uefi {
-            check("Secure Boot", Err("Activa UEFI.".into()));
-        }
-        if hw.uefi {
-            check(
-                "Firmware UEFI",
-                hardware::check_firmware(
-                    &runtime::disk_state_dir(path)?.join("hardware"),
-                    hw.secure_boot,
-                )
-                .map_err(Into::into),
+        Ok(())
+    })();
+    if let Err(e) = result {
+        add("Configuración", "ERROR", e.to_string());
+    }
+    rows
+}
+
+pub(super) fn doctor_output(path: Option<&Path>, json: bool) -> Result<()> {
+    let rows = diagnose(path);
+    if json {
+        println!("{}", serde_json::to_string(&rows)?);
+    } else {
+        for row in &rows {
+            println!(
+                "[{}] {} {}",
+                row["state"].as_str().unwrap(),
+                row["check"].as_str().unwrap(),
+                row["detail"].as_str().unwrap()
             );
-        }
-        if hw.tpm2 {
-            check("TPM 2.0 (swtpm)", tool_version("swtpm"));
         }
     }
-    if failed {
+    if rows.iter().any(|r| r["state"] == "ERROR") {
         return Err("El diagnóstico encontró errores.".into());
     }
     Ok(())
@@ -686,9 +776,7 @@ fn start(
         cmd.args(["-drive", &format!("file={file},format=qcow2,if=virtio")]);
     }
     let net = cfg["tipo_conexion"].as_str().unwrap_or("NAT");
-    if net.contains("Ninguna") {
-        cmd.args(["-nic", "none"]);
-    } else {
+    if let Some(mac) = network_mac(path, cfg)? {
         let backend = if net.contains("Bridge") {
             format!(
                 "bridge,br={}",
@@ -700,7 +788,12 @@ fn start(
                 if rule.host.port() == 0 || rule.guest_port == 0 {
                     return Err("El puerto de reenvío debe ser mayor que cero".into());
                 }
-                backend.push_str(&format!(",hostfwd=tcp:{}-:{}", rule.host, rule.guest_port));
+                backend.push_str(&format!(
+                    ",hostfwd={}:{}-:{}",
+                    rule.protocol.as_str(),
+                    rule.host,
+                    rule.guest_port
+                ));
             }
             backend
         };
@@ -712,15 +805,10 @@ fn start(
             "-netdev",
             &format!("{backend},id=n"),
             "-device",
-            &format!(
-                "{model},netdev=n,mac={}",
-                crate::mac::address(
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .ok_or("Nombre inválido")?
-                )
-            ),
+            &format!("{model},netdev=n,mac={mac}"),
         ]);
+    } else {
+        cmd.args(["-nic", "none"]);
     }
     cmd.args([
         "-boot",
@@ -809,17 +897,17 @@ pub(super) fn dispatch(
     match cmd {
         "help" | "--help" | "-h" => {
             println!(
-                "kemu install [ISO] | add [QCOW2] | start [VM] | export VM CARPETA | restore CARPETA [VOLUMEN] | doctor [VM] | status [VM] [--json] | pause VM | resume VM | shutdown VM | logs VM | list | show [VM] | edit [VM] | delete [VM] | help"
+                "kemu install [ISO] | add [QCOW2] | start [VM] | export VM CARPETA | restore CARPETA [VOLUMEN] | verify CARPETA [VOLUMEN] | history VM | doctor [VM] [--json] | status [VM] [--json] | pause VM | resume VM | shutdown VM | logs VM | list | show [VM] | edit [VM] | delete [VM] | help"
             );
             println!("Reanudar una instalación: kemu start VM --iso RUTA");
             return Ok(());
         }
         "install" | "add" => return create(cmd, arg, home, config, p, sessions),
-        "doctor" if arg.is_none() => return doctor(None),
-        "pause" | "resume" | "shutdown" | "logs" if arg.is_none() => {
+        "doctor" if arg.is_none() => return doctor_output(None, false),
+        "history" | "pause" | "resume" | "shutdown" | "logs" if arg.is_none() => {
             return Err("Indica el nombre o la ruta de la VM.".into());
         }
-        "pause" | "resume" | "shutdown" | "logs" => (),
+        "history" | "pause" | "resume" | "shutdown" | "logs" => (),
         "doctor" | "list" | "show" | "start" | "edit" | "delete" => (),
         _ => return Err(format!("Comando desconocido: {cmd}").into()),
     }
@@ -837,7 +925,7 @@ pub(super) fn dispatch(
     let path = match matches.as_slice() {
         [] => return Err("No se encontró la VM".into()),
         [one] => one.clone(),
-        _ if matches!(cmd, "pause" | "resume" | "shutdown" | "logs") => {
+        _ if arg.is_some() || matches!(cmd, "pause" | "resume" | "shutdown" | "logs") => {
             return Err("Nombre ambiguo. Indica la ruta de la VM.".into());
         }
         _ => {
@@ -850,6 +938,12 @@ pub(super) fn dispatch(
             matches[i].clone()
         }
     };
+    if cmd == "history" {
+        for line in session::history(&runtime::disk_state_dir(&path)?)? {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     if cmd == "logs" {
         let logs = match session::Machine::connect(&path) {
             Some(machine) => machine.logs(),
@@ -880,7 +974,7 @@ pub(super) fn dispatch(
     }
     let meta = path.with_extension("json");
     if cmd == "doctor" {
-        return doctor(Some(&path));
+        return doctor_output(Some(&path), false);
     }
     if cmd == "delete" {
         let _lock = runtime::lock_disk(&path)?;
@@ -896,7 +990,12 @@ pub(super) fn dispatch(
         let hardware = directory.join("hardware");
         tui::wait_with_progress("Eliminando la máquina virtual", || {
             fs::remove_file(path)?;
-            for name in ["last-log.json", "state.json"] {
+            for name in [
+                "last-log.json",
+                "state.json",
+                "history.json",
+                "history.lock",
+            ] {
                 match fs::remove_file(directory.join(name)) {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -905,6 +1004,9 @@ pub(super) fn dispatch(
             }
             if hardware.exists() {
                 fs::remove_dir_all(hardware)?;
+            }
+            if directory.is_dir() && fs::read_dir(&directory)?.next().is_none() {
+                fs::remove_dir(&directory)?;
             }
             if meta.exists() {
                 fs::remove_file(meta)?;

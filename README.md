@@ -13,8 +13,11 @@ Puedes empezar con una ISO de instalación o importar un disco QCOW2 existente. 
 | Controlar su ejecución | Iniciar, pausar, reanudar, reiniciar o solicitar el apagado al sistema invitado. |
 | Monitorizar recursos | Consultar gráficas en vivo de CPU, RAM, tráfico de red y lectura y escritura de disco. |
 | Inspeccionar la red | Consultar direcciones IP, puertos TCP en escucha, reenvíos NAT y cambios recientes en recuadros separados. |
-| Editar reenvíos NAT | Agregar, editar y quitar reglas TCP desde la vista Puertos y revisar la lista antes de guardar. |
+| Editar reenvíos NAT | Agregar, editar y quitar reglas TCP y UDP desde la vista Puertos y revisar la lista antes de guardar. |
 | Gestionar snapshots | Crear, restaurar y eliminar snapshots de disco con nombre desde su propia pestaña. El recuadro de Hardware muestra los más recientes con su fecha y hora local. |
+| Copias y clones | Exportar, verificar, restaurar o clonar en segundo plano. Pulsa **v** para verificar una copia y **t** para consultar el resultado. |
+| Organizar volúmenes | Registrar carpetas con alias y reunir sus VMs en el inventario. |
+| Diagnóstico e historial | **o** comprueba los requisitos de arranque. En los detalles, **h** muestra los últimos 64 eventos. |
 | Revisar registros | Ver los mensajes de QEMU y consultar el registro de la última sesión después de apagar una VM. |
 
 La inspección de puertos requiere **QEMU Guest Agent** en el sistema invitado y un host Unix. Cuando el invitado proporciona esos datos, Kemu también muestra el proceso, el PID y el usuario asociados al puerto. [Guía técnica de Kemu](rust/README.md)
@@ -106,7 +109,9 @@ También puedes usar la línea de comandos:
 ```sh
 kemu list
 kemu doctor
-kemu doctor mi-vm
+kemu doctor mi-vm --json
+kemu verify /ruta/copia /ruta/volumen
+kemu history mi-vm
 kemu status --json
 kemu pause mi-vm
 kemu resume mi-vm

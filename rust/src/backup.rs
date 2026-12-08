@@ -3,6 +3,12 @@ use std::path::Component;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+pub type Counter = std::sync::Arc<std::sync::atomic::AtomicU64>;
+thread_local! {static TRANSFER:std::cell::RefCell<Option<Counter>>=const {std::cell::RefCell::new(None)};}
+pub fn track_transfer(counter: Counter) {
+    TRANSFER.with(|c| *c.borrow_mut() = Some(counter));
+}
+
 fn copy_entry(source: &Path, target: &Path) -> io::Result<()> {
     let kind = fs::symlink_metadata(source)?.file_type();
     if kind.is_dir() {
@@ -12,7 +18,30 @@ fn copy_entry(source: &Path, target: &Path) -> io::Result<()> {
             copy_entry(&entry.path(), &target.join(entry.file_name()))?;
         }
     } else if kind.is_file() {
-        fs::copy(source, target)?;
+        if let Some(counter) = TRANSFER.with(|c| c.borrow().clone()) {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut input = fs::File::open(source)?;
+            let mut output = fs::File::create_new(target)?;
+            let mut buffer = vec![0; 1024 * 1024];
+            let mut length = 0;
+            loop {
+                let n = input.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                if buffer[..n].iter().all(|&b| b == 0) {
+                    output.seek(SeekFrom::Current(n as i64))?;
+                } else {
+                    output.write_all(&buffer[..n])?;
+                }
+                length += n as u64;
+                counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            output.set_len(length)?;
+            fs::set_permissions(target, input.metadata()?.permissions())?;
+        } else {
+            fs::copy(source, target)?;
+        }
     } else {
         return Err(io::Error::other(format!(
             "Archivo especial en la copia: {}",
@@ -23,6 +52,9 @@ fn copy_entry(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 fn validate_disk(disk: &Path) -> Result<()> {
+    if !fs::symlink_metadata(disk)?.is_file() {
+        return Err("El disco debe ser un archivo regular".into());
+    }
     let info = vm::disk_info(disk)?;
     if info["format"] != "qcow2"
         || !info["backing-filename"].is_null()
@@ -57,8 +89,8 @@ pub fn export(disk: &Path, destination: &Path) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("Nombre de disco inválido")?;
-    let manifest =
-        serde_json::json!({"version":1,"name":name,"config":cfg,"hardware":hardware.try_exists()?});
+    let mut manifest = serde_json::json!({"files": fingerprints(root)?, "version":2,"name":name,"config":cfg,"hardware":hardware.try_exists()?});
+    manifest["manifest_sha256"] = checksum(serde_json::to_vec(&manifest)?.as_slice())?.into();
     fs::write(
         root.join("backup.json"),
         serde_json::to_vec_pretty(&manifest)?,
@@ -83,13 +115,23 @@ pub fn export(disk: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn restore(bundle: &Path, volume: &Path) -> Result<PathBuf> {
-    let manifest = vm::read_config(&bundle.join("backup.json"))?;
+fn manifest(bundle: &Path) -> Result<serde_json::Value> {
+    let mut manifest = vm::read_config(&bundle.join("backup.json"))?;
+    if manifest["version"] == 2 || manifest.get("manifest_sha256").is_some() {
+        let expected = manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_sha256")
+            .ok_or("Falta la suma del manifiesto")?;
+        if expected != checksum(serde_json::to_vec(&manifest)?.as_slice())? {
+            return Err("Manifiesto alterado".into());
+        }
+    }
     let name = manifest["name"]
         .as_str()
         .ok_or("Falta el nombre del disco")?;
     let file = Path::new(name);
-    if manifest["version"] != 1
+    if !matches!(manifest["version"].as_u64(), Some(1 | 2))
         || !manifest["config"].is_object()
         || !matches!(
             file.components().collect::<Vec<_>>().as_slice(),
@@ -100,16 +142,34 @@ pub fn restore(bundle: &Path, volume: &Path) -> Result<PathBuf> {
     {
         return Err("Formato de copia inválido.".into());
     }
-    let hardware = manifest["hardware"]
+    manifest["hardware"]
         .as_bool()
         .ok_or("Manifest de hardware inválido")?;
+    let hardware = bundle.join("hardware");
+    let present = match fs::symlink_metadata(&hardware) {
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => return Err("Entrada de hardware inválida".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if present != manifest["hardware"].as_bool().unwrap() {
+        return Err("Estado de hardware incoherente".into());
+    }
+    Ok(manifest)
+}
+
+pub fn restore(bundle: &Path, volume: &Path) -> Result<PathBuf> {
+    let manifest = manifest(bundle)?;
+    let file = Path::new(manifest["name"].as_str().unwrap());
     let origin = bundle.join("hardware");
+    let hardware = manifest["hardware"].as_bool().unwrap();
     install_copy(
         &bundle.join("disk.qcow2"),
         hardware.then_some(origin.as_path()),
         &manifest["config"],
         volume,
         file,
+        Some(&manifest),
     )
 }
 
@@ -136,6 +196,7 @@ pub fn clone_vm(source: &Path, name: &str, volume: &Path) -> Result<PathBuf> {
         config["guest"] = serde_json::json!(guest::configured(&config, source).name);
     }
     config.as_object_mut().unwrap().remove("reenvios_tcp");
+    config.as_object_mut().unwrap().remove("reenvios_nat");
     let hardware = runtime::disk_state_dir(source)?.join("hardware");
     let has_hardware = hardware.try_exists()?;
     install_copy(
@@ -144,6 +205,7 @@ pub fn clone_vm(source: &Path, name: &str, volume: &Path) -> Result<PathBuf> {
         &config,
         volume,
         Path::new(&format!("{name}.qcow2")),
+        None,
     )
 }
 
@@ -153,6 +215,7 @@ fn install_copy(
     cfg: &serde_json::Value,
     volume: &Path,
     file: &Path,
+    manifest: Option<&serde_json::Value>,
 ) -> Result<PathBuf> {
     fs::create_dir_all(volume)?;
     let disk = volume.canonicalize()?.join(file);
@@ -174,6 +237,9 @@ fn install_copy(
         }
         copy_entry(origin, &stage.path().join("hardware"))?;
     }
+    if let Some(manifest) = manifest {
+        compare_files(stage.path(), manifest)?;
+    }
     fs::hard_link(meta, &config)?;
     let mut created_state = false;
     let publish = (|| -> io::Result<()> {
@@ -191,6 +257,14 @@ fn install_copy(
         }
         return Err(e.into());
     }
+    session::record_disk(
+        &disk,
+        if manifest.is_some() {
+            "VM restaurada desde copia"
+        } else {
+            "VM creada por clonación"
+        },
+    );
     Ok(disk)
 }
 
@@ -248,4 +322,224 @@ fn clone_preserves_snapshots_and_isolates_disk_and_ports() {
             .success()
     );
     assert_eq!(vm::disk_info(&source).unwrap()["virtual-size"], 8 << 20);
+}
+
+type Files = std::collections::BTreeMap<String, (u64, String)>;
+
+fn checksum(mut input: impl std::io::Read) -> Result<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    #[cfg(unix)]
+    let mut command = Command::new("sha256sum");
+    #[cfg(windows)]
+    let mut command = {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Console]::OpenStandardInput())).Replace('-','')"]);
+        cmd
+    };
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut sink = child.stdin.take().unwrap();
+    let mut buffer = vec![0; 1024 * 1024];
+    let transfer = (|| -> io::Result<()> {
+        loop {
+            let n = input.read(&mut buffer)?;
+            if n == 0 {
+                return Ok(());
+            }
+            sink.write_all(&buffer[..n])?;
+            TRANSFER.with(|c| {
+                if let Some(counter) = c.borrow().as_ref() {
+                    counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    })();
+    drop(sink);
+    let output = child.wait_with_output()?;
+    transfer?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let hash = text.split_whitespace().next().unwrap_or("");
+    if !output.status.success() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("No se pudo calcular SHA-256".into());
+    }
+    Ok(hash.to_ascii_lowercase())
+}
+
+fn fingerprints(root: &Path) -> Result<Files> {
+    fn visit(root: &Path, relative: &Path, files: &mut Files) -> Result<()> {
+        let path = root.join(relative);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                visit(root, &relative.join(entry?.file_name()), files)?;
+            }
+        } else if meta.is_file() {
+            let key = relative
+                .components()
+                .map(|c| c.as_os_str().to_str().ok_or("Nombre no Unicode"))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .join("/");
+            files.insert(
+                key,
+                (
+                    meta.len(),
+                    checksum(fs::File::open(&path)?)
+                        .map_err(|e| format!("{}: {e}", path.display()))?,
+                ),
+            );
+        } else {
+            return Err(format!("Archivo especial: {}", path.display()).into());
+        }
+        Ok(())
+    }
+    let mut files = Files::new();
+    visit(root, Path::new("disk.qcow2"), &mut files)?;
+    if root.join("hardware").try_exists()? {
+        visit(root, Path::new("hardware"), &mut files)?;
+    }
+    Ok(files)
+}
+
+fn compare_files(root: &Path, manifest: &serde_json::Value) -> Result<()> {
+    if manifest["version"] == 1 {
+        return Ok(());
+    }
+    let expected: Files = serde_json::from_value(manifest["files"].clone())?;
+    let actual = fingerprints(root)?;
+    for key in expected.keys().chain(actual.keys()) {
+        if expected.get(key) != actual.get(key) {
+            return Err(format!("Contenido diferente o archivo ausente: {key}").into());
+        }
+    }
+    Ok(())
+}
+
+pub struct Report(Vec<(&'static str, Result<String>)>);
+impl Report {
+    pub fn failed(&self) -> bool {
+        self.0.iter().any(|(_, r)| r.is_err())
+    }
+    pub fn text(&self) -> String {
+        self.0
+            .iter()
+            .map(|(name, result)| {
+                format!(
+                    "{name}: {}",
+                    match result {
+                        Ok(s) => s.clone(),
+                        Err(e) => format!("Pendiente o fallida · {e}"),
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+pub fn verify(bundle: &Path, volume: &Path) -> Report {
+    let metadata = manifest(bundle);
+    let read_manifest = || metadata.as_ref().map_err(|e| e.to_string());
+    let disk = bundle.join("disk.qcow2");
+    let integrity = (|| {
+        let m = read_manifest()?;
+        validate_disk(&disk)?;
+        compare_files(bundle, m)?;
+        if m["version"] == 1 {
+            return Err("Copia antigua sin sumas de origen; estructura válida".into());
+        }
+        Ok("Contenido verificado con SHA-256".into())
+    })();
+    let destination = (|| {
+        let m = read_manifest()?;
+        let path = volume.join(m["name"].as_str().unwrap());
+        for target in [
+            path.clone(),
+            path.with_extension("json"),
+            runtime::disk_state_dir(&path)?,
+        ] {
+            if target.try_exists()? {
+                return Err(format!("Destino ocupado: {}", target.display()).into());
+            }
+        }
+        fn size(path: &Path) -> Result<u64> {
+            let m = fs::symlink_metadata(path)?;
+            if m.is_file() {
+                return Ok(m.len());
+            }
+            if !m.is_dir() {
+                return Err("Archivo especial en la copia".into());
+            }
+            let mut bytes = 0;
+            for entry in fs::read_dir(path)? {
+                bytes += size(&entry?.path())?;
+            }
+            Ok(bytes)
+        }
+        let mut needed = size(&disk)? + fs::metadata(bundle.join("backup.json"))?.len();
+        if m["hardware"] == true {
+            needed += size(&bundle.join("hardware"))?;
+        }
+        let absolute = std::path::absolute(volume)?;
+        let existing = absolute
+            .ancestors()
+            .find(|dir| dir.exists())
+            .ok_or("Destino inaccesible")?;
+        let free = vm::host_free_space(existing)?;
+        if free < needed {
+            return Err(
+                format!("Espacio insuficiente: {needed} bytes necesarios, {free} libres").into(),
+            );
+        }
+        let probe = tempfile::tempdir_in(existing)?;
+        fs::File::create(probe.path().join("test"))?;
+        fs::hard_link(probe.path().join("test"), probe.path().join("link"))?;
+        Ok(format!(
+            "{} disponible · {free} bytes libres",
+            volume.display()
+        ))
+    })();
+    let startup = (|| {
+        let m = read_manifest()?;
+        validate_disk(&disk)?;
+        let cfg = &m["config"];
+        let hw = vm::hardware_config(cfg)?;
+        let mut errors = Vec::new();
+        let mut check = |name: &str, r: Result<()>| {
+            if let Err(e) = r {
+                errors.push(format!("{name}: {e}"));
+            }
+        };
+        check("QEMU", vm::tool_version("qemu-system-x86_64"));
+        if hw.secure_boot && !hw.uefi {
+            check("Secure Boot", Err("Activa UEFI.".into()));
+        }
+        if hw.uefi {
+            check(
+                "Firmware",
+                hardware::check_firmware(&bundle.join("hardware"), hw.secure_boot)
+                    .map_err(Into::into),
+            );
+        }
+        if hw.tpm2 {
+            check("TPM", vm::tool_version("swtpm"));
+        }
+        check(
+            "Medio de arranque",
+            vm::boot_iso(&disk, cfg, None).map(|_| ()),
+        );
+        if errors.is_empty() {
+            Ok("Requisitos comprobados sin iniciar la VM".into())
+        } else {
+            Err(errors.join(" · ").into())
+        }
+    })();
+    Report(vec![
+        ("Integridad", integrity),
+        ("Volumen de destino", destination),
+        ("Requisitos de arranque", startup),
+    ])
 }

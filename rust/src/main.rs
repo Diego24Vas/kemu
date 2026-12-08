@@ -86,17 +86,34 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut preferences = Preferences::load(&config_path, &home)?;
 
     if let Some(cmd) = command {
-        if cmd == "export" || cmd == "restore" {
+        if cmd == "export" || cmd == "restore" || cmd == "verify" {
             let source = PathBuf::from(args.next().ok_or("Indica la VM o carpeta de copia.")?);
             let destination = args.next().map(PathBuf::from);
             if args.next().is_some() {
                 return Err("Demasiados argumentos".into());
+            }
+            if cmd == "verify" {
+                let report = backup::verify(
+                    &source,
+                    destination.as_deref().unwrap_or(&preferences.volume_dir),
+                );
+                println!("{}", report.text());
+                return if report.failed() {
+                    Err("Hay comprobaciones pendientes o fallidas.".into())
+                } else {
+                    Ok(())
+                };
             }
             if cmd == "restore" {
                 let disk = backup::restore(
                     &source,
                     destination.as_deref().unwrap_or(&preferences.volume_dir),
                 )?;
+                if destination.is_some() {
+                    let volume = disk.parent().unwrap().to_owned();
+                    preferences.volumes.entry(volume).or_default();
+                    preferences.save(&config_path)?;
+                }
                 println!("VM restaurada en {}", disk.display());
             } else {
                 let dest = destination.ok_or("Indica una carpeta nueva para la copia.")?;
@@ -112,15 +129,30 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             return Ok(());
         }
-        if cmd == "status" {
+        if cmd == "status" || cmd == "doctor" {
             let mut json = false;
             let mut target = None;
             for arg in args {
                 if arg == "--json" && !json {
                     json = true;
                 } else if arg == "--json" || target.replace(PathBuf::from(arg)).is_some() {
-                    return Err("Uso: kemu status [VM] [--json]".into());
+                    return Err(format!("Uso: kemu {} [VM] [--json]", cmd.to_string_lossy()).into());
                 }
+            }
+            if cmd == "doctor" {
+                let disk = if let Some(name) = target {
+                    let matches: Vec<_> = vm::inventory(&home, &preferences)?
+                        .into_iter()
+                        .filter(|d| vm::matches_vm(d, &name))
+                        .collect();
+                    let [disk] = matches.as_slice() else {
+                        return Err("Indica una VM existente y única por ruta.".into());
+                    };
+                    Some(disk.clone())
+                } else {
+                    None
+                };
+                return vm::doctor_output(disk.as_deref(), json);
             }
             return vm::status(&home, &preferences, target.as_deref(), json);
         }
@@ -229,6 +261,7 @@ fn configure_locations(
     home: &Path,
     config_path: &Path,
     preferences: &mut Preferences,
+    mut restore: impl FnMut(PathBuf, PathBuf) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     loop {
         let volume = format!(
@@ -239,6 +272,7 @@ fn configure_locations(
             volume.as_str(),
             "Añadir carpeta de búsqueda",
             "Quitar carpeta de búsqueda",
+            "Administrar volúmenes registrados",
             "Restaurar copia en el volumen actual",
             "Volver",
         ];
@@ -252,7 +286,15 @@ fn configure_locations(
                     ask_directory("Carpeta de volúmenes:", Some(&current), home, false)?
                 {
                     create_directory(&path)?;
-                    preferences.volume_dir = path;
+                    preferences
+                        .volumes
+                        .entry(preferences.volume_dir.clone())
+                        .or_default();
+                    preferences.volume_dir = path.canonicalize()?;
+                    preferences
+                        .volumes
+                        .entry(preferences.volume_dir.clone())
+                        .or_default();
                     preferences.save(config_path)?;
                 }
             }
@@ -283,9 +325,61 @@ fn configure_locations(
                 }
             }
             3 => {
+                let mut choices = vec!["Registrar volumen".to_owned()];
+                choices.extend(preferences.volumes.iter().map(|(path, alias)| {
+                    format!(
+                        "{alias} {} · {}",
+                        path.display(),
+                        if path.is_dir() {
+                            "disponible"
+                        } else {
+                            "desconectado"
+                        }
+                    )
+                }));
+                if let Some(choice) = Select::new("Volúmenes", choices).raw_prompt_skippable()? {
+                    if choice.index == 0 {
+                        if let Some(path) = ask_directory("Ruta del volumen", None, home, true)? {
+                            let alias = Text::new("Alias").prompt_skippable()?;
+                            if let Some(alias) = alias {
+                                preferences.volumes.insert(path.canonicalize()?, alias);
+                            }
+                        }
+                    } else {
+                        let path = preferences
+                            .volumes
+                            .keys()
+                            .nth(choice.index - 1)
+                            .unwrap()
+                            .clone();
+                        let mut options = vec!["Volver"];
+                        if path.is_dir() {
+                            options.push("Usar por defecto");
+                        }
+                        if path != preferences.volume_dir {
+                            options.push("Quitar del inventario");
+                        }
+                        match Select::new("Volumen", options).prompt_skippable()? {
+                            Some("Usar por defecto") => {
+                                preferences
+                                    .volumes
+                                    .entry(preferences.volume_dir.clone())
+                                    .or_default();
+                                preferences.volume_dir = path;
+                            }
+                            Some("Quitar del inventario") => {
+                                preferences.volumes.remove(&path);
+                            }
+                            _ => continue,
+                        }
+                    }
+                    preferences.save(config_path)?;
+                }
+            }
+            4 => {
                 if let Some(bundle) = ask_directory("Carpeta de la copia", None, home, true)? {
-                    let disk = backup::restore(&bundle, &preferences.volume_dir)?;
-                    println!("VM restaurada en {}", disk.display());
+                    restore(bundle, preferences.volume_dir.clone())?;
+                    return Ok(());
                 }
             }
             _ => return Ok(()),

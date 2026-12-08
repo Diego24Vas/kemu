@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct Preferences {
     pub image_dirs: Vec<PathBuf>,
     pub volume_dir: PathBuf,
+    #[serde(default)]
+    pub volumes: std::collections::BTreeMap<PathBuf, String>,
     pub recent_files: Vec<PathBuf>,
 }
 
@@ -38,6 +40,7 @@ impl Preferences {
                 let preferences = Self {
                     image_dirs: vec![image_dir],
                     volume_dir,
+                    volumes: Default::default(),
                     recent_files: Vec::new(),
                 };
                 preferences.save(config_path)?;

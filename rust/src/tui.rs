@@ -165,6 +165,74 @@ fn label(
     )
 }
 
+const HOST_REFRESH: Duration = Duration::from_secs(1);
+const BODY_TOP: u16 = 2;
+const RAM_ICON: &str = "\u{efc5}";
+
+struct HostUsage {
+    system: sysinfo::System,
+    sampled_at: Instant,
+    cpu_ready: bool,
+}
+
+impl HostUsage {
+    fn new() -> Self {
+        let mut system = sysinfo::System::new();
+        system.refresh_cpu_usage();
+        system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+        Self {
+            system,
+            sampled_at: Instant::now(),
+            cpu_ready: false,
+        }
+    }
+
+    fn indicators(&mut self, width: u16) -> String {
+        if self.sampled_at.elapsed() >= HOST_REFRESH.max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL) {
+            self.system.refresh_cpu_usage();
+            self.system
+                .refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+            self.sampled_at = Instant::now();
+            self.cpu_ready = !self.system.cpus().is_empty();
+        }
+        let cpu = self
+            .cpu_ready
+            .then(|| f64::from(self.system.global_cpu_usage()));
+        let total = self.system.total_memory();
+        let ram = (total > 0).then(|| 100.0 * self.system.used_memory() as f64 / total as f64);
+        let percent = |value: Option<f64>| match value.filter(|v| v.is_finite()) {
+            Some(value) => format!("{:>3.0}%", value.clamp(0.0, 100.0)),
+            None => "  —%".into(),
+        };
+        let cpu = percent(cpu);
+        let ram = percent(ram);
+        if width >= 60 {
+            format!("Host │  CPU {cpu} │ {RAM_ICON} RAM {ram} │")
+        } else {
+            format!("Host │{cpu}│{RAM_ICON}{ram}│")
+        }
+    }
+}
+
+// The terminal screens are drawn on one thread and share the same host sample.
+thread_local! {
+    static HOST_USAGE: std::cell::RefCell<HostUsage> = std::cell::RefCell::new(HostUsage::new());
+}
+
+fn draw_header(out: &mut impl Write, width: u16, title: &str) -> io::Result<()> {
+    let indicators = HOST_USAGE.with(|usage| usage.borrow_mut().indicators(width));
+    let usage_width = indicators
+        .chars()
+        .filter_map(UnicodeWidthChar::width)
+        .sum::<usize>() as u16;
+    if let Some(x) = width.checked_sub(usage_width) {
+        label(out, 0, 0, x.saturating_sub(2), title, Color::Cyan)?;
+        label(out, x, 0, usage_width, &indicators, Color::Cyan)
+    } else {
+        label(out, 0, 0, width, title, Color::Cyan)
+    }
+}
+
 fn installation_status(machine: Option<&session::Machine>, windows: bool) -> &'static str {
     match machine {
         Some(m) if m.booted_with_iso() && !m.paused() && windows => {
@@ -347,6 +415,7 @@ fn draw_hardware_panels(
 }
 
 fn draw(
+    preferences: &Preferences,
     guests: &[&guest::Guest],
     disks: &[PathBuf],
     selected: usize,
@@ -358,22 +427,13 @@ fn draw(
     let mut out = io::stdout().lock();
     queue!(out, Clear(ClearType::All))?;
     if h < 10 || w < 42 {
-        label(
-            &mut out,
-            0,
-            0,
-            w,
-            "Amplía la terminal · q salir",
-            Color::Yellow,
-        )?;
+        draw_header(&mut out, w, "Amplía la terminal · q salir")?;
     } else {
         let split = (u32::from(w) * 2 / 5) as u16;
         let active = disks.get(selected).and_then(|path| sessions.get(path));
         let paused = sessions.values().filter(|m| m.paused()).count();
-        label(
+        draw_header(
             &mut out,
-            0,
-            0,
             w,
             &format!(
                 "KEMU  ◆  Inventario   {} VM   {RUNNING_ICON} {}   {PAUSED_ICON} {}   {OFF_ICON} {}",
@@ -385,7 +445,6 @@ fn draw(
                     .filter(|path| !sessions.contains_key(*path))
                     .count()
             ),
-            Color::Cyan,
         )?;
         label(
             &mut out,
@@ -398,7 +457,7 @@ fn draw(
             ),
             Color::Yellow,
         )?;
-        let panel_top = if h == 10 { 2 } else { 3 };
+        let panel_top = BODY_TOP;
         let padding = u16::from(h >= 12);
         let content_top = panel_top + 1 + padding;
         let height = h - 5 - panel_top;
@@ -444,7 +503,18 @@ fn draw(
                 5,
                 y,
                 split - 6,
-                &format!("{} {name}", guests[i].icon),
+                &format!(
+                    "{} {name} · {}",
+                    guests[i].icon,
+                    path.parent()
+                        .map(|dir| preferences
+                            .volumes
+                            .get(dir)
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| dir.display().to_string()))
+                        .unwrap_or_default()
+                ),
                 color,
             )?;
         }
@@ -479,10 +549,14 @@ fn draw(
             )?;
         }
         let actions = match active.map(|m| m.paused()) {
-            Some(true) => "[p Reanudar] [s Apagar] [r Reiniciar] [x Forzar apagado]",
-            Some(false) => "[p Pausar] [s Apagar] [r Reiniciar] [x Forzar apagado]",
-            None if !disks.is_empty() => "[g Encender] [b Con ISO] [e Editar] [d Eliminar]",
-            None => "[i Instalar] [a Importar]",
+            Some(true) => {
+                "[p Reanudar] [s Apagar] [r Reiniciar] [x Forzar apagado] [o Diagnóstico]"
+            }
+            Some(false) => "[p Pausar] [s Apagar] [r Reiniciar] [x Forzar apagado] [o Diagnóstico]",
+            None if !disks.is_empty() => {
+                "[g Encender] [b Con ISO] [e Editar] [d Eliminar] [o Diagnóstico]"
+            }
+            None => "",
         };
         let lines = wrap_log(actions, w);
         for (i, line) in lines.iter().take(2).enumerate() {
@@ -502,7 +576,7 @@ fn draw(
             0,
             h - 1,
             w,
-            "i instalar  a QCOW2  c importar copia  u ubicaciones  F5 actualizar  q salir",
+            "i instalar  a QCOW2  c importar  v verificar  u volúmenes  t resultado",
             Color::Cyan,
         )?;
     }
@@ -592,7 +666,7 @@ fn launch_error_summary(error: &str) -> &'static str {
     if error.contains("Failed to get") && error.contains("lock") || error.contains("VM ocupada:") {
         "Disco en uso. Apaga la otra instancia de la VM. Pulsa l para ver Logs."
     } else {
-        "QEMU no pudo iniciar. Pulsa l para ver el error en Logs."
+        "QEMU no pudo iniciar. Pulsa o para diagnosticar o l para ver el registro."
     }
 }
 
@@ -790,8 +864,8 @@ fn draw_metrics(
     let columns = if show_ips && width >= 64 { 2 } else { 1 };
     let disk_gap = usize::from(columns == 2 && charts.len() > 3);
     let chart_rows = (charts.len() + disk_gap).div_ceil(columns);
-    let network_height = 4;
-    let side_by_side = columns == 2 && charts.len() >= 3 && rows > chart_rows * 3;
+    let network_height = 5;
+    let side_by_side = columns == 2 && charts.len() >= 3 && rows >= chart_rows * 3 + 2;
     let (y, rows) = if show_ips && !side_by_side {
         let height = rows.min(network_height);
         draw_network_card(out, machine, x, y, width, height)?;
@@ -805,7 +879,14 @@ fn draw_metrics(
     if charts.is_empty() {
         return label(out, x, y, width, "Midiendo recursos…", Color::DarkGrey);
     }
-    let chart_space = rows - usize::from(side_by_side && rows < chart_rows * 4);
+    let extra_network_rows = if !side_by_side || rows >= chart_rows * 5 {
+        0
+    } else if rows > chart_rows * 4 {
+        1
+    } else {
+        2
+    };
+    let chart_space = rows - extra_network_rows;
     let (height, gap) = if chart_space + 1 >= chart_rows * 6 {
         (5, 1)
     } else if chart_space >= chart_rows * 5 {
@@ -950,7 +1031,18 @@ fn draw_network_card(
             x + 2,
             y + 1 + row as u16,
             inner_width,
-            &format!("{family} · {addresses}"),
+            &format!("{family:<4} · {addresses}"),
+            Color::Cyan,
+        )?;
+    }
+    if rows >= 3 {
+        let mac = machine.network_mac();
+        label(
+            out,
+            x + 2,
+            y + 3,
+            inner_width,
+            &format!("{:<4} · {}", "MAC", mac.as_deref().unwrap_or("—")),
             Color::Cyan,
         )?;
     }
@@ -961,7 +1053,7 @@ fn draw_charts(out: &mut impl Write, machine: &session::Machine, w: u16, h: u16)
     panel(
         out,
         0,
-        2,
+        BODY_TOP,
         w,
         h - 8,
         "\u{f080} Recursos en vivo",
@@ -1013,7 +1105,7 @@ fn draw_hardware(
     let stride = if rows >= 10 { 2 } else { 1 };
     let fields = [
         (guest.icon, "Sistema", guest.name),
-        ("\u{efc5}", "RAM", ram.as_str()),
+        (RAM_ICON, "RAM", ram.as_str()),
         ("\u{f2db}", "vCPU", cpu.as_str()),
         ("\u{f0e8}", "Red", network),
     ];
@@ -1115,20 +1207,13 @@ fn details(
     let mut out = io::stdout().lock();
     queue!(out, Clear(ClearType::All))?;
     if w < 36 || h < if ports.is_some() && !logs { 17 } else { 13 } {
-        label(
-            &mut out,
-            0,
-            0,
-            w,
-            "Amplía la terminal · Esc volver",
-            Color::Yellow,
-        )?;
+        draw_header(&mut out, w, "Amplía la terminal · Esc volver")?;
         out.flush()?;
         return Ok(());
     }
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let (icon, state_color) = machine_indicator(machine);
-    let title = format!("KEMU  ◆  {} {name} · {}", guest.icon, guest.name);
+    let title = format!("  KEMU  ◆  {} {name} · {}", guest.icon, guest.name);
     let tabs = if logs {
         "Logs"
     } else if snapshot_selection.is_some() {
@@ -1138,12 +1223,11 @@ fn details(
     } else {
         "[1 Recursos]  2 Puertos  3 Snapshots"
     };
-    let title_width: usize = title.chars().filter_map(UnicodeWidthChar::width).sum();
     let tab_width = tabs.len() as u16;
     let tab_x = (w - tab_width) / 2;
-    let tab_y = u16::from(title_width + 5 > usize::from(tab_x));
+    let tab_y = 1;
+    draw_header(&mut out, w, &title)?;
     label(&mut out, 0, 0, 1, icon, state_color)?;
-    label(&mut out, 2, 0, w - 2, &title, Color::Cyan)?;
     label(&mut out, tab_x, tab_y, tab_width, tabs, Color::Cyan)?;
     if !logs && !snapshots_supported {
         let disabled_tab = "3 Snapshots";
@@ -1163,7 +1247,7 @@ fn details(
         panel(
             &mut out,
             0,
-            2,
+            BODY_TOP,
             w,
             body_height,
             "Logs de QEMU",
@@ -1204,7 +1288,7 @@ fn details(
     } else if let Some(selection) = snapshot_selection {
         draw_snapshot_panel(
             &mut out,
-            (0, 2, w, body_height),
+            (0, BODY_TOP, w, body_height),
             snapshots,
             Some(selection.index),
             "Apaga la VM para consultar el disco.",
@@ -1348,7 +1432,7 @@ fn details(
         };
         let sections = [
             (title.as_str(), lines),
-            ("Reenvíos NAT · TCP", nat_lines),
+            ("Reenvíos NAT · TCP/UDP", nat_lines),
             ("Cambios recientes", events),
         ]
         .map(|(title, lines)| {
@@ -1370,7 +1454,7 @@ fn details(
             .unwrap_or_default();
         *port_scroll = (*port_scroll).min(max_scroll);
 
-        let mut y = 2;
+        let mut y = BODY_TOP;
         for ((title, lines), rows) in sections.iter().zip(panel_rows) {
             let rows_usize = usize::from(rows);
             let start = (*port_scroll).min(lines.len().saturating_sub(rows_usize));
@@ -1383,7 +1467,13 @@ fn details(
     } else if let Some(m) = machine {
         draw_charts(&mut out, m, w, h)?;
     } else {
-        draw_hardware_panels(&mut out, guest, path, (0, 2, w, body_height), snapshots)?;
+        draw_hardware_panels(
+            &mut out,
+            guest,
+            path,
+            (0, BODY_TOP, w, body_height),
+            snapshots,
+        )?;
     }
     if let Some(selection) = snapshot_selection.filter(|_| !logs) {
         panel(&mut out, 0, h - 6, w, 4, "Acciones", Color::DarkCyan)?;
@@ -1446,7 +1536,7 @@ fn details(
         } else if ports.is_some() {
             "n editor NAT   ↑↓ puerto   RePág/AvPág desplazar   Esc volver"
         } else {
-            "← → Tab seleccionar   Enter activar   l logs   Esc volver"
+            "← → Tab seleccionar   Enter activar   h historial   o diagnóstico   l logs   t resultado   Esc volver"
         },
         Color::Cyan,
     )?;
@@ -1454,10 +1544,56 @@ fn details(
     Ok(())
 }
 
+struct CopyJob {
+    label: String,
+    bytes: backup::Counter,
+    handle: Option<thread::JoinHandle<(String, Option<PathBuf>)>>,
+}
+impl CopyJob {
+    fn restore(bundle: PathBuf, volume: PathBuf) -> Self {
+        Self::start(
+            format!("Importar copia {} → {}", bundle.display(), volume.display()),
+            move || {
+                let disk = backup::restore(&bundle, &volume)?;
+                Ok((
+                    format!("Copia restaurada en {}", disk.display()),
+                    Some(disk),
+                ))
+            },
+        )
+    }
+    fn start(
+        label: String,
+        work: impl FnOnce() -> Result<(String, Option<PathBuf>)> + Send + 'static,
+    ) -> Self {
+        let bytes = backup::Counter::default();
+        let counter = bytes.clone();
+        let handle = thread::spawn(move || {
+            backup::track_transfer(counter);
+            work().unwrap_or_else(|e| (format!("Error: {e}"), None))
+        });
+        Self {
+            label,
+            bytes,
+            handle: Some(handle),
+        }
+    }
+}
+impl Drop for CopyJob {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()> {
     if !io::stdout().is_terminal() {
         return Err("Abre una terminal interactiva o ejecuta kemu help.".into());
     }
+    let mut job: Option<CopyJob> = None;
+    let mut last_report = String::new();
+    let mut last_disk = None;
     let mut sessions = session::Sessions::new();
     let mut detail = None::<PathBuf>;
     let mut ports = None::<usize>;
@@ -1493,6 +1629,24 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
         let screen = Screen::enter()?;
         let mut snapshot_cache: Option<((PathBuf, bool), SnapshotList)> = None;
         let action = loop {
+            if job
+                .as_ref()
+                .is_some_and(|j| j.handle.as_ref().unwrap().is_finished())
+            {
+                let mut finished = job.take().unwrap();
+                (last_report, last_disk) = finished
+                    .handle
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap_or_else(|_| ("Error interno en la operación".into(), None));
+                status = last_report
+                    .lines()
+                    .next()
+                    .unwrap_or("Finalizado")
+                    .to_owned();
+                break "job-finished";
+            }
             sessions.retain(|path, m| {
                 if m.finished() {
                     archive.insert(
@@ -1541,6 +1695,14 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             } else {
                 snapshot_cache = None;
             }
+            let job_status = job.as_ref().map(|j| {
+                format!(
+                    "{} MiB procesados · {}",
+                    j.bytes.load(std::sync::atomic::Ordering::Relaxed) / (1 << 20),
+                    j.label
+                )
+            });
+            let display_status = job_status.as_deref().unwrap_or(&status);
             let snapshots = snapshot_cache.as_ref().map(|(_, snapshots)| snapshots);
             if let Some(path) = detail.as_ref() {
                 if let Some(i) = disks.iter().position(|p| p == path) {
@@ -1558,16 +1720,24 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         snapshots,
                         logs.then_some(log_offset),
                         archive.get(path).map(Vec::as_slice).unwrap_or_default(),
-                        &status,
+                        display_status,
                     )?;
                 } else {
                     detail = None;
                     continue;
                 }
             } else {
-                draw(&guests, &disks, selected, &status, &sessions, snapshots)?;
+                draw(
+                    p,
+                    &guests,
+                    &disks,
+                    selected,
+                    display_status,
+                    &sessions,
+                    snapshots,
+                )?;
             }
-            if !event::poll(std::time::Duration::from_secs(1))? {
+            if !event::poll(HOST_REFRESH)? {
                 continue;
             }
             let Event::Key(key) = event::read()? else {
@@ -1586,6 +1756,9 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 continue;
             }
             let machine = disks.get(selected).and_then(|path| sessions.get(path));
+            if key.code == KeyCode::Char('t') && !last_report.is_empty() {
+                break "report";
+            }
             if detail.is_some() {
                 let actions = buttons(machine.map(|m| m.paused()));
                 match key.code {
@@ -1597,6 +1770,8 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         }
                         continue;
                     }
+                    KeyCode::Char('h') => break "history",
+                    KeyCode::Char('o') => break "doctor",
                     KeyCode::Char('l') => {
                         logs = !logs;
                         log_offset = 0;
@@ -1724,7 +1899,21 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     _ => continue,
                 }
             }
+            if job.is_some()
+                && (matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+                    || key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                if let Some(j) = job.as_mut()
+                    && !j.label.starts_with("Espera")
+                {
+                    j.label = format!("Espera a que termine para salir · {}", j.label);
+                }
+                continue;
+            }
             match key.code {
+                KeyCode::Char('v') => break "verify",
+                KeyCode::Char('o') if !disks.is_empty() => break "doctor",
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
                 }
@@ -1773,13 +1962,31 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 }
                 return Ok(());
             }
+            if matches!(action, "export" | "restore" | "verify" | "clone") && job.is_some() {
+                return Err("Hay una operación en curso".into());
+            }
+            if action == "job-finished" {
+                return Ok(());
+            }
             if action == "refresh" {
                 return Ok(());
             }
-            if action == "restore" {
-                if let Some(bundle) = browse(None, "Importar copia", home, p)? {
-                    let disk = backup::restore(&bundle, &p.volume_dir)?;
-                    status = format!("Copia importada en {}", disk.display());
+            if matches!(action, "restore" | "verify") {
+                let title = if action == "restore" {
+                    "Importar copia"
+                } else {
+                    "Verificar copia"
+                };
+                if let Some(bundle) = browse(None, title, home, p)? {
+                    let volume = p.volume_dir.clone();
+                    job = Some(if action == "restore" {
+                        CopyJob::restore(bundle, volume)
+                    } else {
+                        CopyJob::start(
+                            format!("{title} {} → {}", bundle.display(), volume.display()),
+                            move || Ok((backup::verify(&bundle, &volume).text(), None)),
+                        )
+                    });
                 }
                 return Ok(());
             }
@@ -1792,8 +1999,14 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         .to_owned();
                     name.push("-copia");
                     let dest = parent.join(name);
-                    backup::export(disk, &dest)?;
-                    status = format!("Copia guardada en {}", dest.display());
+                    let disk = disk.clone();
+                    job = Some(CopyJob::start(
+                        format!("Exportando {} → {}", disk.display(), dest.display()),
+                        move || {
+                            backup::export(&disk, &dest)?;
+                            Ok((format!("Copia guardada en {}", dest.display()), None))
+                        },
+                    ));
                 }
                 return Ok(());
             }
@@ -1819,6 +2032,8 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 "locations" => "Ubicaciones",
                 "edit" => "Editar VM",
                 "storage" => "Almacenamiento",
+                "history" => "Historial de la VM",
+                "report" => "Resultado de la operación",
                 "doctor" => "Diagnóstico de arranque",
                 "export" => "Exportar copia",
                 "clone" => "Clonar VM",
@@ -1832,7 +2047,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             {
                 let (w, _) = terminal::size()?;
                 let mut out = io::stdout().lock();
-                label(&mut out, 0, 0, w, "KEMU  ◆  Administración", Color::Cyan)?;
+                draw_header(&mut out, w, "KEMU  ◆  Administración")?;
                 panel(&mut out, 0, 2, w, 3, title, Color::DarkCyan)?;
                 let context = match action {
                     "locations" => Some(p.volume_dir.as_path()),
@@ -1896,29 +2111,64 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         .with_default(&suggested)
                         .prompt_skippable()?
                     {
-                        let disk = backup::clone_vm(source, &name, &p.volume_dir)?;
-                        status = format!("VM clonada en {}", disk.display());
+                        let source = source.clone();
+                        let volume = p.volume_dir.clone();
+                        job = Some(CopyJob::start(
+                            format!("Clonando {} → {name}", source.display()),
+                            move || {
+                                let disk = backup::clone_vm(&source, &name, &volume)?;
+                                Ok((format!("VM clonada en {}", disk.display()), Some(disk)))
+                            },
+                        ));
+                    }
+                    Ok(())
+                }
+                "history" => {
+                    let mut entries =
+                        session::history(&runtime::disk_state_dir(&disks[selected])?)?;
+                    entries.reverse();
+                    if entries.is_empty() {
+                        entries.push("Sin eventos registrados.".into());
+                    }
+                    Select::new("Historial · eventos recientes", entries)
+                        .with_help_message("↑↓ recorrer · Esc volver")
+                        .prompt_skippable()?;
+                    Ok(())
+                }
+                "report" => {
+                    println!("{last_report}");
+                    let mut options = vec!["Volver"];
+                    if action == "report"
+                        && last_disk.as_ref().is_some_and(|path| disks.contains(path))
+                    {
+                        options.push("Abrir VM");
+                    }
+                    if Select::new("Consulta", options).prompt_skippable()? == Some("Abrir VM") {
+                        detail = last_disk.clone();
+                        logs = false;
+                        ports = None;
+                        snapshot_selection = None;
+                        button = 0;
                     }
                     Ok(())
                 }
                 "storage" => vm::storage_menu(&disks[selected]),
                 "doctor" => {
-                    let result = vm::dispatch(
-                        action,
-                        disks.get(selected).cloned(),
-                        None,
-                        home,
-                        config,
-                        p,
-                        None,
-                    );
+                    let result =
+                        vm::doctor_output(disks.get(selected).map(PathBuf::as_path), false);
                     if let Err(error) = &result {
                         println!("{error}");
                     }
                     Select::new("Diagnóstico", vec!["Volver"]).prompt_skippable()?;
                     result
                 }
-                "locations" => configure_locations(home, config, p),
+                "locations" => configure_locations(home, config, p, |bundle, volume| {
+                    if job.is_some() {
+                        return Err("Hay una operación en curso".into());
+                    }
+                    job = Some(CopyJob::restore(bundle, volume));
+                    Ok(())
+                }),
                 "install" | "add" => {
                     vm::dispatch(action, image, None, home, config, p, Some(&mut sessions))
                 }
@@ -1953,8 +2203,10 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             }
             Err(e) => e.to_string(),
             Ok(())
-                if matches!(action, "export" | "restore" | "nat" | "clone")
-                    || action.starts_with("snapshot-") =>
+                if matches!(
+                    action,
+                    "job-finished" | "export" | "restore" | "nat" | "clone"
+                ) || action.starts_with("snapshot-") =>
             {
                 status
             }
@@ -1971,10 +2223,18 @@ fn snapshot_prompt(
 ) -> Result<Option<String>> {
     terminal::disable_raw_mode()?;
     execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0), Show)?;
-    println!(
-        "KEMU  ◆  Snapshots · {}",
-        path.file_stem().unwrap_or_default().to_string_lossy()
-    );
+    let (width, _) = terminal::size()?;
+    let mut out = io::stdout().lock();
+    draw_header(
+        &mut out,
+        width,
+        &format!(
+            "KEMU  ◆  Snapshots · {}",
+            path.file_stem().unwrap_or_default().to_string_lossy()
+        ),
+    )?;
+    execute!(out, MoveTo(0, BODY_TOP))?;
+    drop(out);
     if action == "snapshot-create" {
         let Some(name) = Text::new("Nombre del snapshot").prompt_skippable()? else {
             return Ok(None);
@@ -2032,6 +2292,7 @@ fn edit_nat(path: &Path) -> Result<bool> {
     let mut selected = 0usize;
     let mut editing = None;
     let mut focus = 0;
+    let mut protocol = vm::Protocol::Tcp;
     let mut fields = nat_fields(None);
     let mut cursor = fields[0].len();
     let mut message = "";
@@ -2040,24 +2301,21 @@ fn edit_nat(path: &Path) -> Result<bool> {
         let (w, h) = terminal::size()?;
         let fits = w >= 44 && h >= 16;
         let list_rows = usize::from(h.saturating_sub(14));
-        let draft_changed = fields != nat_fields(editing.and_then(|index| rules.get(index)));
+        let draft_changed = protocol
+            != editing
+                .and_then(|i: usize| rules.get(i))
+                .map_or(vm::Protocol::Tcp, |r| r.protocol)
+            || fields != nat_fields(editing.and_then(|index| rules.get(index)));
         let mut out = io::stdout().lock();
         queue!(out, Hide, Clear(ClearType::All))?;
         if fits {
-            label(
-                &mut out,
-                0,
-                0,
-                w,
-                &format!("KEMU  ◆  Reenvíos NAT TCP · {name}"),
-                Color::Cyan,
-            )?;
+            draw_header(&mut out, w, &format!("KEMU  ◆  Reenvíos NAT · {name}"))?;
             panel(
                 &mut out,
                 0,
                 2,
                 w,
-                5,
+                6,
                 if editing.is_some() {
                     "Editar regla"
                 } else {
@@ -2084,6 +2342,22 @@ fn edit_nat(path: &Path) -> Result<bool> {
                     },
                 )?;
             }
+            label(
+                &mut out,
+                2,
+                5,
+                w - 4,
+                &format!(
+                    "{} Protocolo         [ {} ]",
+                    if focus == 2 { "›" } else { " " },
+                    protocol.as_str().to_uppercase()
+                ),
+                if focus == 2 {
+                    Color::Yellow
+                } else {
+                    Color::White
+                },
+            )?;
             let action = if editing.is_some() {
                 "Actualizar regla"
             } else {
@@ -2092,10 +2366,10 @@ fn edit_nat(path: &Path) -> Result<bool> {
             label(
                 &mut out,
                 4,
-                5,
+                6,
                 w - 6,
                 &format!("[ {action} ]"),
-                if focus == 2 {
+                if focus == 3 {
                     Color::Yellow
                 } else {
                     Color::Cyan
@@ -2108,7 +2382,7 @@ fn edit_nat(path: &Path) -> Result<bool> {
                 w,
                 h - 12,
                 &format!("Reglas agregadas ({})", rules.len()),
-                if focus == 3 {
+                if focus == 4 {
                     Color::Cyan
                 } else {
                     Color::DarkBlue
@@ -2121,7 +2395,7 @@ fn edit_nat(path: &Path) -> Result<bool> {
             for (i, rule) in rules.iter().enumerate().skip(first).take(list_rows) {
                 let marker = if editing == Some(i) {
                     "*"
-                } else if focus == 3 && selected == i {
+                } else if focus == 4 && selected == i {
                     "›"
                 } else {
                     " "
@@ -2131,8 +2405,8 @@ fn edit_nat(path: &Path) -> Result<bool> {
                     2,
                     9 + (i - first) as u16,
                     w - 4,
-                    &format!("{marker} {} → TCP {}", rule.host, rule.guest_port),
-                    if focus == 3 && selected == i {
+                    &format!("{marker} {rule}"),
+                    if focus == 4 && selected == i {
                         Color::Yellow
                     } else {
                         Color::White
@@ -2160,8 +2434,10 @@ fn edit_nat(path: &Path) -> Result<bool> {
                 0,
                 h - 2,
                 w,
-                if focus == 3 {
+                if focus == 4 {
                     "↑↓ elegir · Enter editar · Supr quitar"
+                } else if focus == 2 {
+                    "← → protocolo · Enter avanzar"
                 } else {
                     "Enter avanzar/aplicar · Ctrl+U limpiar campo"
                 },
@@ -2183,18 +2459,14 @@ fn edit_nat(path: &Path) -> Result<bool> {
                 queue!(out, MoveTo(22 + cursor as u16, 3 + focus as u16), Show)?;
             }
         } else {
-            label(
-                &mut out,
-                0,
-                0,
-                w,
-                "Amplía la terminal · Esc cancelar",
-                Color::Yellow,
-            )?;
+            draw_header(&mut out, w, "Amplía la terminal · Esc cancelar")?;
         }
         out.flush()?;
         drop(out);
 
+        if !event::poll(HOST_REFRESH)? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -2209,6 +2481,7 @@ fn edit_nat(path: &Path) -> Result<bool> {
             if draft_changed || editing.is_some() {
                 editing = None;
                 fields = nat_fields(None);
+                protocol = vm::Protocol::Tcp;
                 focus = 0;
                 cursor = fields[0].len();
                 message = "Edición de regla cancelada.";
@@ -2234,25 +2507,26 @@ fn edit_nat(path: &Path) -> Result<bool> {
                     if rule.guest_port == 0 {
                         return Some("El puerto invitado debe estar entre 1 y 65535.");
                     }
-                    nat_host_error(&rules, index, rule.host)
+                    nat_host_error(&rules, index, rule.host, rule.protocol)
                 }) {
                     message = error;
                     continue;
                 }
                 let mut updated = original.clone();
-                updated["reenvios_tcp"] = updated_rules;
+                updated.as_object_mut().unwrap().remove("reenvios_tcp");
+                updated["reenvios_nat"] = updated_rules;
                 vm::save_config_edit(path, &original, &updated)?;
                 return Ok(true);
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                focus = (focus + if key.code == KeyCode::Tab { 1 } else { 3 }) % 4;
+                focus = (focus + if key.code == KeyCode::Tab { 1 } else { 4 }) % 5;
                 cursor = fields.get(focus).map_or(0, String::len);
             }
-            KeyCode::Up if focus == 3 => selected = selected.saturating_sub(1),
-            KeyCode::Down if focus == 3 => {
+            KeyCode::Up if focus == 4 => selected = selected.saturating_sub(1),
+            KeyCode::Down if focus == 4 => {
                 selected = (selected + 1).min(rules.len().saturating_sub(1))
             }
-            KeyCode::Enter | KeyCode::Delete if focus == 3 && selected < rules.len() => {
+            KeyCode::Enter | KeyCode::Delete if focus == 4 && selected < rules.len() => {
                 if draft_changed {
                     message = "Aplica o cancela la regla del formulario primero.";
                     continue;
@@ -2262,21 +2536,32 @@ fn edit_nat(path: &Path) -> Result<bool> {
                     selected = selected.min(rules.len().saturating_sub(1));
                     editing = None;
                     fields = nat_fields(None);
+                    protocol = vm::Protocol::Tcp;
                     message = "Regla quitada. F2 guarda los cambios.";
                 } else {
                     editing = Some(selected);
                     fields = nat_fields(rules.get(selected));
+                    protocol = rules[selected].protocol;
                     focus = 0;
                     cursor = fields[0].len();
                 }
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 2 => {
+                protocol = match protocol {
+                    vm::Protocol::Tcp => vm::Protocol::Udp,
+                    vm::Protocol::Udp => vm::Protocol::Tcp,
+                };
+            }
+            KeyCode::Enter if focus == 1 || focus == 2 => {
+                focus += 1;
             }
             KeyCode::Enter if focus == 0 => {
                 focus = 1;
                 cursor = fields[1].len();
             }
-            KeyCode::Enter if focus < 3 => {
+            KeyCode::Enter if focus < 4 => {
                 let index = editing.unwrap_or(rules.len());
-                match parse_nat_rule(&fields, &rules, index) {
+                match parse_nat_rule(&fields, &rules, index, protocol) {
                     Ok(rule) => {
                         if let Some(current) = rules.get_mut(index) {
                             *current = rule;
@@ -2286,6 +2571,7 @@ fn edit_nat(path: &Path) -> Result<bool> {
                         selected = index;
                         editing = None;
                         fields = nat_fields(None);
+                        protocol = vm::Protocol::Tcp;
                         focus = 0;
                         cursor = fields[0].len();
                         message = "Regla aplicada. F2 guarda los cambios.";
@@ -2335,17 +2621,19 @@ fn parse_nat_rule(
     fields: &[String; 2],
     rules: &[vm::NatRule],
     index: usize,
+    protocol: vm::Protocol,
 ) -> std::result::Result<vm::NatRule, (usize, &'static str)> {
     let host = fields[0]
         .parse()
         .map_err(|_| (0, "Usa una IPv4 y un puerto entre 1 y 65535."))?;
-    if let Some(error) = nat_host_error(rules, index, host) {
+    if let Some(error) = nat_host_error(rules, index, host, protocol) {
         return Err((0, error));
     }
     let guest_port = fields[1]
         .parse::<std::num::NonZeroU16>()
         .map_err(|_| (1, "El puerto invitado debe estar entre 1 y 65535."))?;
     Ok(vm::NatRule {
+        protocol,
         host,
         guest_port: guest_port.get(),
     })
@@ -2355,6 +2643,7 @@ fn nat_host_error(
     rules: &[vm::NatRule],
     index: usize,
     host: std::net::SocketAddrV4,
+    protocol: vm::Protocol,
 ) -> Option<&'static str> {
     if host.port() == 0 {
         return Some("El puerto del host debe estar entre 1 y 65535.");
@@ -2364,12 +2653,27 @@ fn nat_host_error(
         .enumerate()
         .any(|(i, rule)| {
             i != index
+                && protocol == rule.protocol
                 && rule.host.port() == host.port()
                 && (rule.host.ip() == host.ip()
                     || rule.host.ip().is_unspecified()
                     || host.ip().is_unspecified())
         })
         .then_some("El puerto del host se superpone con otra regla NAT de esta VM.")
+}
+
+#[test]
+fn nat_accepts_distinct_protocols_on_the_same_port() {
+    let cfg = serde_json::json!({"reenvios_tcp":[{"host":"0.0.0.0:5353","guest_port":53}]});
+    let mut rules = vm::nat_rules(&cfg).unwrap();
+    let fields = ["127.0.0.1:5353".into(), "53".into()];
+    assert!(parse_nat_rule(&fields, &rules, 1, vm::Protocol::Tcp).is_err());
+    rules.push(parse_nat_rule(&fields, &rules, 1, vm::Protocol::Udp).unwrap());
+    let saved = serde_json::json!({"reenvios_nat":rules});
+    let loaded = vm::nat_rules(&saved).unwrap();
+    assert_eq!(loaded[0].protocol.as_str(), "tcp");
+    assert_eq!(loaded[1].protocol.as_str(), "udp");
+    assert!(parse_nat_rule(&fields, &loaded, 2, vm::Protocol::Udp).is_err());
 }
 
 fn entries(dir: &Path, kind: Option<ImageKind>) -> io::Result<Vec<(bool, PathBuf)>> {
@@ -2453,6 +2757,7 @@ fn browse(
         .image_dirs
         .iter()
         .map(PathBuf::as_path)
+        .chain(p.volumes.keys().map(PathBuf::as_path))
         .chain([p.volume_dir.as_path(), home])
         .filter(|d| d.is_dir())
         .collect();
@@ -2493,14 +2798,7 @@ fn browse(
             {
                 let mut out = io::stdout().lock();
                 queue!(out, Clear(ClearType::All))?;
-                label(
-                    &mut out,
-                    0,
-                    0,
-                    w,
-                    &format!("KEMU  ◆  Explorador  /  {title}"),
-                    Color::Cyan,
-                )?;
+                draw_header(&mut out, w, &format!("KEMU  ◆  Explorador  /  {title}"))?;
                 panel(&mut out, 0, 2, w, 3, "Filtro", Color::DarkCyan)?;
                 label(
                     &mut out,
@@ -2635,6 +2933,9 @@ fn browse(
                 )?;
                 out.flush()?;
             }
+            if !event::poll(HOST_REFRESH)? {
+                continue;
+            }
             let Event::Key(key) = event::read()? else {
                 continue;
             };
@@ -2765,7 +3066,7 @@ fn setting_icon(name: &str) -> &'static str {
     match name {
         "Nombre" => "",
         "Sistema invitado" => "",
-        "RAM" => "",
+        "RAM" => RAM_ICON,
         "vCPU" => "",
         "Red" => "",
         "Interfaz puente" => "",
@@ -2900,17 +3201,14 @@ pub(super) fn creation_form(
         let form_y = if compact { 2 } else { 6 };
         let min_height = (form_y + content_height + 3).max(18);
         if w >= 38 && h >= min_height {
-            label(
+            draw_header(
                 &mut out,
-                0,
-                0,
                 w,
                 if import {
                     "KEMU  ◆  Importar QCOW2"
                 } else {
                     "KEMU  ◆  Instalar máquina virtual"
                 },
-                Color::Cyan,
             )?;
             if !compact {
                 panel(
@@ -3035,17 +3333,13 @@ pub(super) fn creation_form(
                 Color::Cyan,
             )?;
         } else {
-            label(
-                &mut out,
-                0,
-                0,
-                w,
-                "Amplía la terminal · Esc cancelar",
-                Color::Yellow,
-            )?;
+            draw_header(&mut out, w, "Amplía la terminal · Esc cancelar")?;
         }
         out.flush()?;
         drop(out);
+        if !event::poll(HOST_REFRESH)? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -3259,16 +3553,13 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
         queue!(out, Clear(ClearType::All))?;
         let fits = w >= 38 && h >= 14 && (!review || usize::from(h - 8) >= changes.len());
         if fits {
-            label(
+            draw_header(
                 &mut out,
-                0,
-                0,
                 w,
                 &format!(
                     "KEMU  ◆  Editar VM  /  {}",
                     path.file_stem().unwrap_or_default().to_string_lossy()
                 ),
-                Color::Cyan,
             )?;
             let top = if review { 2 } else { 6 };
             let rows = usize::from(h - top - 6).min(order.len());
@@ -3406,17 +3697,13 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
                 Color::Cyan,
             )?;
         } else {
-            label(
-                &mut out,
-                0,
-                0,
-                w,
-                "Amplía la terminal · Esc cancelar",
-                Color::Yellow,
-            )?;
+            draw_header(&mut out, w, "Amplía la terminal · Esc cancelar")?;
         }
         out.flush()?;
         drop(out);
+        if !event::poll(HOST_REFRESH)? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };

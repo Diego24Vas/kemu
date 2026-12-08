@@ -524,6 +524,14 @@ fn draw(
         let first = (selected + 1).saturating_sub(rows);
         for (i, path) in disks.iter().enumerate().skip(first).take(rows) {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            let alias = path
+                .parent()
+                .and_then(|dir| preferences.volumes.get(dir))
+                .filter(|alias| !alias.is_empty());
+            let display = match alias {
+                Some(alias) => format!("{} {name} · {alias}", guests[i].icon),
+                None => format!("{} {name}", guests[i].icon),
+            };
             let (mark, color) = if i == selected {
                 ("›", Color::Cyan)
             } else {
@@ -533,25 +541,7 @@ fn draw(
             let (icon, state_color) = machine_indicator(sessions.get(path));
             label(&mut out, 1, y, 1, mark, color)?;
             label(&mut out, 3, y, 1, icon, state_color)?;
-            label(
-                &mut out,
-                5,
-                y,
-                split - 6,
-                &format!(
-                    "{} {name} · {}",
-                    guests[i].icon,
-                    path.parent()
-                        .map(|dir| preferences
-                            .volumes
-                            .get(dir)
-                            .filter(|s| !s.is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| dir.display().to_string()))
-                        .unwrap_or_default()
-                ),
-                color,
-            )?;
+            label(&mut out, 5, y, split - 6, &display, color)?;
         }
         if let Some(machine) = active {
             draw_ip(&mut out, machine, split + 2, content_top, w - split - 4)?;

@@ -112,10 +112,18 @@ La TUI exporta, verifica, restaura o clona en segundo plano, con una operación 
 
 ## Volúmenes, diagnóstico e historial
 
-En **u → Ubicaciones → Administrar volúmenes registrados** puedes registrar una carpeta con un alias, elegir el destino predeterminado o retirar un volumen del inventario. Las carpetas desconectadas conservan su registro. El inventario reúne las VMs de los volúmenes disponibles e indica su procedencia. Una restauración por CLI a otro volumen lo registra automáticamente. Usa la ruta absoluta del QCOW2 cuando dos máquinas tengan el mismo nombre.
+En **u → Ubicaciones → Administrar volúmenes registrados** puedes registrar una carpeta con un alias, elegir el destino predeterminado o retirar un volumen del inventario. Las carpetas desconectadas conservan su registro. El inventario reúne las VMs de los volúmenes disponibles y muestra el alias del volumen si tiene uno configurado. Una restauración por CLI a otro volumen lo registra automáticamente. Usa la ruta absoluta del QCOW2 cuando dos máquinas tengan el mismo nombre.
 
 Pulsa **o** desde el inventario o los detalles para consultar el diagnóstico de la VM seleccionada. La CLI admite `kemu doctor [VM] --json`. Desde los detalles, **h** muestra el historial. También puedes ejecutar `kemu history VM`. Kemu conserva los últimos 64 eventos por VM, con fecha UTC, entre sesiones. Una solicitud de apagado y el fin de la sesión aparecen como eventos distintos.
 
 ## Publicar actualizaciones
+
+Kemu usa el esquema `MAYOR.MENOR.PARCHE`. A partir de `1.0.1`, aumenta el número según el cambio más importante de la publicación.
+
+| Tipo de cambio | Siguiente versión desde `1.0.1` |
+| --- | --- |
+| Cambios incompatibles en comandos, configuración o formatos de datos | `2.0.0` |
+| Funciones nuevas compatibles | `1.1.0` |
+| Correcciones de errores compatibles | `1.0.2` |
 
 Aumenta la versión de Kemu en `Cargo.toml` y actualiza `Cargo.lock`. Integra los cambios en `main` y ejecuta el flujo **Publicar Kemu** desde esa rama en GitHub Actions. El flujo prueba y compila los ejecutables para Linux y Windows x86-64, crea la etiqueta de versión y publica los archivos en GitHub Releases. Los usuarios reciben el aviso al abrir el inventario y pueden instalar la versión con `kemu update`.

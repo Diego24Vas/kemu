@@ -47,6 +47,12 @@ Linux usa ss y Windows usa PowerShell. El canal se crea al arrancar la VM en
 un host Unix. Si ya estaba encendida antes de actualizar Kemu, apágala e
 iníciala de nuevo para agregar el canal.
 
+Para máquinas nuevas, Kemu prepara QEMU Guest Agent al instalar desde una ISO
+de Ubuntu Server 24.04 o posterior si `xorriso` está disponible en el host.
+El instalador conserva sus preguntas y usa los repositorios de Ubuntu para
+instalar el paquete al final. Si el agente no responde, **Puertos** muestra
+los pasos para instalarlo dentro del invitado según el sistema seleccionado.
+
 En Puertos, ↑ y ↓ seleccionan el puerto. RePág y AvPág recorren los detalles.
 El agente consulta las escuchas TCP cada cinco segundos. Los últimos 32 cambios
 se conservan durante la sesión de la VM y se muestran con hora UTC.
@@ -65,11 +71,7 @@ el próximo arranque de la VM.
 
 ## Snapshots de disco
 
-Abre los detalles de una VM con Enter y pulsa **3**. Con la VM apagada,
-pulsa **c** para crear un snapshot con nombre. Usa ↑ o ↓ para seleccionar uno,
-**Enter** para restaurarlo o **Supr** para eliminarlo. Restaurar o eliminar
-requiere confirmación. También puedes recorrer los botones de **Acciones** con
-Tab y activarlos con Enter. El recuadro de Hardware muestra los snapshots más
+Abre los detalles de una VM con Enter y pulsa **3**. Usa ↑ y ↓ para seleccionar un snapshot. Recorre las acciones disponibles con ←, → o Tab y pulsa Enter para activar la acción resaltada. Restaurar y eliminar requieren confirmación. El recuadro de Hardware muestra los snapshots más
 recientes con su fecha y hora local, según la zona horaria del equipo. En la
 pestaña puedes ver toda la lista.
 

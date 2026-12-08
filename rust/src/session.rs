@@ -19,6 +19,12 @@ pub struct Hardware {
     pub tpm2: bool,
 }
 
+impl Hardware {
+    pub(crate) fn supports_disk_snapshots(&self) -> bool {
+        !self.uefi && !self.secure_boot && !self.tpm2
+    }
+}
+
 pub type Sessions = BTreeMap<PathBuf, Machine>;
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +34,8 @@ struct Launch {
     program: OsString,
     args: Vec<OsString>,
     booted_with_iso: bool,
+    #[serde(default)]
+    agent_install_iso: Option<PathBuf>,
     ram: String,
     vcpus: u32,
 }
@@ -88,6 +96,7 @@ impl Machine {
         disk: &Path,
         lock: File,
         booted_with_iso: bool,
+        agent_install_iso: Option<&Path>,
         ram: String,
         vcpus: u32,
     ) -> io::Result<Self> {
@@ -105,12 +114,18 @@ impl Machine {
                 program: cmd.get_program().to_os_string(),
                 args: cmd.get_args().map(OsString::from).collect(),
                 booted_with_iso,
+                agent_install_iso: agent_install_iso.map(Path::to_owned),
                 ram,
                 vcpus,
             },
         )?;
 
-        let mut worker = Command::new(std::env::current_exe()?);
+        // Keep the worker on this version even if an update replaced the executable.
+        #[cfg(target_os = "linux")]
+        let executable = PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
+        let executable = std::env::current_exe()?;
+        let mut worker = Command::new(&executable);
         worker
             .arg("--session-worker")
             .arg(disk)
@@ -141,7 +156,12 @@ impl Machine {
 
         // The worker owns the disk lock for the whole lifetime of QEMU.
         drop(lock);
-        let mut child = worker.spawn()?;
+        let mut child = worker.spawn().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("No se pudo iniciar el proceso de sesión: {error}"),
+            )
+        })?;
         thread::spawn(move || {
             let _ = child.wait();
         });
@@ -285,6 +305,10 @@ fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
                 .collect::<Vec<_>>()
         });
     cmd.args(launch.args);
+    let agent_seed = match launch.agent_install_iso.as_deref() {
+        Some(image) => vm::prepare_guest_agent(&mut cmd, image),
+        None => Ok(None),
+    };
     let network = std::sync::Arc::new(std::sync::Mutex::new(crate::network::Network::default()));
     #[cfg(unix)]
     let _agent = crate::network::agent::attach(&mut cmd, launch.windows_guest, network.clone())?;
@@ -308,6 +332,11 @@ fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
         launch.ram,
         launch.vcpus,
     )?;
+    match &agent_seed {
+        Ok(Some(_)) => qemu.record("Medio de instalación del agente invitado conectado"),
+        Err(error) => qemu.record(&format!("No se pudo preparar el agente invitado: {error}")),
+        _ => (),
+    }
     let id = start.file_name().unwrap().to_os_string();
     let publish = |qemu: &runtime::Qemu| {
         let mut network = network.lock().unwrap().clone();
@@ -405,6 +434,7 @@ fn preserves_final_logs_and_launch_errors() {
         .map(OsString::from)
         .collect(),
         booted_with_iso: false,
+        agent_install_iso: None,
         ram: "128M".into(),
         vcpus: 1,
     };

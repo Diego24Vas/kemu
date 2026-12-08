@@ -125,7 +125,7 @@ impl Qemu {
             _ => Err(io::Error::other("Acción desconocida")),
         }
     }
-    fn record(&mut self, text: &str) {
+    pub(super) fn record(&mut self, text: &str) {
         if self.events.len() == 64 {
             self.events.pop_front();
         }

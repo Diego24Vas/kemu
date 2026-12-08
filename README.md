@@ -99,7 +99,7 @@ En Linux, el instalador detecta o instala una **Nerd Font** monoespaciada e indi
 3. En los detalles, pulsa **1** para ver Recursos, **2** para entrar a Puertos, **3** para abrir Snapshots o **l** para ver los registros de QEMU.
 4. Con la VM apagada, pulsa **n** en Puertos para editar las reglas NAT. Pulsa **F2** para guardarlas. Se aplicarán en el próximo arranque.
 
-En **Snapshots**, pulsa **c** para crear un punto con nombre o usa **Tab** y **Enter** para seleccionar una acción. La gestión de snapshots de disco requiere una VM apagada con BIOS y TPM desactivado. Restaurar recupera el contenido del disco al momento del snapshot y descarta los cambios posteriores. [Guía de snapshots](rust/README.md#snapshots-de-disco)
+En **Snapshots**, usa ↑ y ↓ para seleccionar un snapshot. Recorre las acciones disponibles con ←, → o Tab y pulsa Enter para activar la acción resaltada. Restaurar y eliminar requieren confirmación. La gestión de snapshots de disco requiere una VM apagada con BIOS y TPM desactivado. Restaurar recupera el contenido del disco al momento del snapshot y descarta los cambios posteriores. [Guía de snapshots](rust/README.md#snapshots-de-disco)
 
 También puedes usar la línea de comandos:
 

@@ -196,6 +196,8 @@ impl Metrics {
                 format!("{:.1} %", (sample[i] / scale).clamp(0., 1.) * 100.)
             } else if i == 1 && sample[i] >= 1024. {
                 format!("{:.2} GiB", sample[i] / 1024.)
+            } else if i >= 2 && sample[i] >= 1024. {
+                format!("{:.2} MiB/s", sample[i] / 1024.)
             } else {
                 format!("{:.1} {unit}", sample[i])
             };
@@ -209,6 +211,8 @@ impl Metrics {
                     format!("{:.2} GiB", scale / 1024.)
                 } else if i == 1 && scale < 1. {
                     format!("{:.0} KiB", scale * 1024.)
+                } else if i >= 2 && scale >= 1024. {
+                    format!("{:.2} MiB/s", scale / 1024.)
                 } else {
                     format!("{scale:.0} {unit}")
                 },
@@ -249,6 +253,19 @@ fn cpu_and_ram_use_assigned_limits_instead_of_observed_peaks() {
     assert_eq!(charts[0].samples, [0., 0.25, 1., 1.]);
     assert_eq!(charts[1].samples, [0., 0.25, 1., 1.]);
     assert_eq!(charts[2].scale, "3 KiB/s");
+}
+
+#[test]
+fn throughput_uses_mib_per_second_for_large_rates() {
+    let mut metrics = Metrics::new(&mut Command::new("qemu")).unwrap();
+    metrics
+        .history
+        .extend([[0., 0., 0., 0., 330594.], [0., 0., 10., 1024., 13881.5]]);
+    let charts = metrics.charts(2, 2048.);
+    assert_eq!(charts[2].value, "10.0 KiB/s");
+    assert_eq!(charts[3].value, "1.00 MiB/s");
+    assert_eq!(charts[4].value, "13.56 MiB/s");
+    assert_eq!(charts[4].scale, "322.85 MiB/s");
 }
 
 #[test]

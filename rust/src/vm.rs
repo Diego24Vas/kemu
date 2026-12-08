@@ -6,21 +6,26 @@ use tempfile::NamedTempFile;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn execute(cmd: &mut Command) -> Result<()> {
-    let status = cmd
-        .status()
-        .map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-    if !status.success() {
-        return Err(format!("{:?}: {status}", cmd.get_program()).into());
+fn run_disk_operation(cmd: &mut Command, title: &str, percentage: bool) -> Result<()> {
+    let output = tui::run_with_progress(cmd, title, percentage)?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("qemu-img: {} {}", output.status, error.trim()).into());
     }
     Ok(())
 }
 
 pub(super) fn disk_info(path: &Path) -> Result<Value> {
-    let out = Command::new("qemu-img")
-        .args(["info", "--output=json"])
-        .arg(path)
-        .output()?;
+    read_disk_info(path, false)
+}
+
+fn read_disk_info(path: &Path, shared: bool) -> Result<Value> {
+    let mut cmd = Command::new("qemu-img");
+    cmd.args(["info", "--output=json"]);
+    if shared {
+        cmd.arg("--force-share");
+    }
+    let out = cmd.arg("--").arg(path).output()?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
     }
@@ -37,8 +42,8 @@ pub(super) struct Snapshot {
     vm_state_size: u64,
 }
 
-pub(super) fn snapshots(path: &Path) -> Result<Vec<Snapshot>> {
-    let info = disk_info(path)?;
+pub(super) fn snapshots(path: &Path, running: bool) -> Result<Vec<Snapshot>> {
+    let info = read_disk_info(path, running)?;
     if info["format"] != "qcow2" {
         return Err("Los snapshots requieren un disco QCOW2.".into());
     }
@@ -61,11 +66,11 @@ pub(super) fn change_snapshot(path: &Path, action: SnapshotAction<'_>) -> Result
     let _lock = runtime::lock_disk(path)?;
     let cfg = read_config(&path.with_extension("json"))?;
     let hardware = hardware_config(&cfg)?;
-    if hardware.uefi || hardware.secure_boot || hardware.tpm2 {
+    if !hardware.supports_disk_snapshots() {
         return Err("Los snapshots de disco requieren BIOS y TPM desactivado.".into());
     }
-    let current = snapshots(path)?;
-    let (flag, target) = match action {
+    let current = snapshots(path, false)?;
+    let (flag, target, title) = match action {
         SnapshotAction::Create(name) => {
             if name.is_empty()
                 || name.bytes().all(|byte| byte.is_ascii_digit())
@@ -81,7 +86,7 @@ pub(super) fn change_snapshot(path: &Path, action: SnapshotAction<'_>) -> Result
             if current.iter().any(|s| s.name == name || s.id == name) {
                 return Err("Ya existe un snapshot con ese nombre o ID.".into());
             }
-            ("-c", name)
+            ("-c", name, "Creando snapshot")
         }
         SnapshotAction::Restore(snapshot) | SnapshotAction::Delete(snapshot) => {
             if current
@@ -98,29 +103,24 @@ pub(super) fn change_snapshot(path: &Path, action: SnapshotAction<'_>) -> Result
             if matches!(action, SnapshotAction::Restore(_)) && snapshot.vm_state_size != 0 {
                 return Err("Este snapshot incluye estado de ejecución y no admite restauración de solo disco.".into());
             }
-            let flag = if matches!(action, SnapshotAction::Restore(_)) {
-                "-a"
+            let (flag, title) = if matches!(action, SnapshotAction::Restore(_)) {
+                ("-a", "Restaurando snapshot")
             } else {
-                "-d"
+                ("-d", "Eliminando snapshot")
             };
-            (flag, snapshot.name.as_str())
+            (flag, snapshot.name.as_str(), title)
         }
     };
-    let output = Command::new("qemu-img")
-        .args(["snapshot", "-f", "qcow2", flag, target, "--"])
-        .arg(path)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "qemu-img: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    Ok(())
+    run_disk_operation(
+        Command::new("qemu-img")
+            .args(["snapshot", "-f", "qcow2", flag, target, "--"])
+            .arg(path),
+        title,
+        false,
+    )
 }
 
-fn hardware_config(cfg: &Value) -> Result<session::Hardware> {
+pub(super) fn hardware_config(cfg: &Value) -> Result<session::Hardware> {
     Ok(cfg
         .get("hardware")
         .map(|value| serde_json::from_value(value.clone()))
@@ -134,11 +134,14 @@ struct DiskExtent {
 }
 
 fn disk_is_empty(path: &Path) -> Result<bool> {
-    let output = Command::new("qemu-img")
-        .args(["map", "-f", "qcow2", "--output=json"])
-        .arg(path)
-        .output()
-        .map_err(|error| format!("No se pudo comprobar el disco con qemu-img: {error}"))?;
+    let output = tui::run_with_progress(
+        Command::new("qemu-img")
+            .args(["map", "-f", "qcow2", "--output=json"])
+            .arg(path),
+        "Comprobando el disco",
+        false,
+    )
+    .map_err(|error| format!("No se pudo comprobar el disco con qemu-img: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "No se pudo leer {}: {}",
@@ -160,6 +163,65 @@ fn check_iso(image: &Path) -> Result<()> {
         .and_then(|mut file| file.read_exact(&mut [0]))
         .map_err(|error| format!("No se pudo leer la ISO {}: {error}", image.display()))?;
     Ok(())
+}
+
+pub(super) fn prepare_guest_agent(
+    cmd: &mut Command,
+    image: &Path,
+) -> io::Result<Option<tempfile::TempDir>> {
+    let mut inspect = Command::new("xorriso");
+    let info = match inspect
+        .args(["-indev"])
+        .arg(image)
+        .arg("-pvd_info")
+        .output()
+    {
+        Ok(info) if info.status.success() => info,
+        _ => return Ok(None),
+    };
+    let volume = String::from_utf8_lossy(&info.stdout);
+    let supported = volume.lines().any(|line| {
+        line.split_once(':')
+            .filter(|(field, _)| field.trim() == "Volume Id")
+            .and_then(|(_, id)| id.trim().strip_prefix("Ubuntu-Server "))
+            .and_then(|version| version.split_whitespace().next())
+            .and_then(|version| version.split_once('.'))
+            .and_then(|(major, _)| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 24)
+    });
+    if !supported {
+        return Ok(None);
+    }
+
+    let seed = tempfile::tempdir()?;
+    fs::write(
+        seed.path().join("meta-data"),
+        "instance-id: kemu-installer\n",
+    )?;
+    fs::write(
+        seed.path().join("user-data"),
+        "#cloud-config\nautoinstall:\n  version: 1\n  interactive-sections: ['*']\n  late-commands:\n    - curtin in-target -- apt-get -y install qemu-guest-agent || true\n",
+    )?;
+    let output = Command::new("xorriso")
+        .args([
+            "-as", "mkisofs", "-quiet", "-volid", "CIDATA", "-rock", "-joliet", "-output",
+        ])
+        .arg(seed.path().join("agent.iso"))
+        .arg(seed.path().join("user-data"))
+        .arg(seed.path().join("meta-data"))
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    let file = seed.path().join("agent.iso");
+    let file = file.to_string_lossy().replace(',', ",,");
+    cmd.args([
+        "-drive",
+        &format!("file={file},format=raw,if=ide,index=3,media=cdrom,readonly=on"),
+    ]);
+    Ok(Some(seed))
 }
 
 fn boot_iso(path: &Path, cfg: &Value, requested: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -436,7 +498,22 @@ fn start(
         cmd.arg("-cdrom").arg(image);
     }
     let key = path.canonicalize()?;
-    let machine = session::Machine::launch(&cmd, win, hw, &key, lock, iso.is_some(), ram, cpu)?;
+    let agent_install_iso = iso
+        .as_deref()
+        .filter(|_| !win && cfg["setup_guest_agent"] == true);
+    let machine = tui::wait_with_progress("Iniciando la máquina virtual", || {
+        session::Machine::launch(
+            &cmd,
+            win,
+            hw,
+            &key,
+            lock,
+            iso.is_some(),
+            agent_install_iso,
+            ram,
+            cpu,
+        )
+    })?;
     if let Some(sessions) = sessions {
         sessions.insert(key, machine);
     } else {
@@ -509,20 +586,23 @@ pub(super) fn dispatch(
         disk_info(&path)?;
         let directory = runtime::disk_state_dir(&path)?;
         let hardware = directory.join("hardware");
-        fs::remove_file(path)?;
-        for name in ["last-log.json", "state.json"] {
-            match fs::remove_file(directory.join(name)) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
+        tui::wait_with_progress("Eliminando la máquina virtual", || {
+            fs::remove_file(path)?;
+            for name in ["last-log.json", "state.json"] {
+                match fs::remove_file(directory.join(name)) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
             }
-        }
-        if hardware.exists() {
-            fs::remove_dir_all(hardware)?;
-        }
-        if meta.exists() {
-            fs::remove_file(meta)?;
-        }
+            if hardware.exists() {
+                fs::remove_dir_all(hardware)?;
+            }
+            if meta.exists() {
+                fs::remove_file(meta)?;
+            }
+            Ok(())
+        })?;
         return Ok(());
     }
     if cmd != "edit" {
@@ -603,7 +683,15 @@ fn create(
             .arg(image.as_ref().ok_or("Falta disco")?)
             .arg(&tmp);
     }
-    execute(&mut tool)?;
+    if sessions.is_some() {
+        tui::clear_creation_form()?;
+    }
+    let title = if add {
+        "Importando disco QCOW2"
+    } else {
+        "Creando disco QCOW2"
+    };
+    run_disk_operation(&mut tool, title, add)?;
     disk_info(&tmp)?;
     tmp.persist_noclobber(&dest)?;
     if let Err(err) = save(&meta, &cfg, true) {
@@ -628,6 +716,44 @@ fn create(
 }
 
 #[test]
+#[ignore = "requiere xorriso"]
+fn prepares_agent_media_only_for_supported_ubuntu_server_isos() {
+    let directory = tempfile::tempdir().unwrap();
+    let contents = directory.path().join("contents");
+    fs::create_dir(&contents).unwrap();
+    for (label, supported) in [
+        ("Ubuntu-Server 24.04.3 LTS amd64", true),
+        ("Ubuntu 24.04.3 LTS amd64", false),
+        ("Ubuntu-Server 22.04.5 LTS amd64", false),
+    ] {
+        let image = directory.path().join("installer.iso");
+        let output = Command::new("xorriso")
+            .args(["-as", "mkisofs", "-volid", label, "-output"])
+            .arg(&image)
+            .arg(&contents)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let mut qemu = Command::new("qemu-system-x86_64");
+        let seed = prepare_guest_agent(&mut qemu, &image).unwrap();
+        assert_eq!(seed.is_some(), supported);
+        if let Some(seed) = seed {
+            let output = Command::new("xorriso")
+                .args(["-indev"])
+                .arg(seed.path().join("agent.iso"))
+                .args(["-pvd_info", "-ls", "/"])
+                .output()
+                .unwrap();
+            let listing = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success());
+            assert!(listing.contains("CIDATA"));
+            assert!(listing.contains("user-data") && listing.contains("meta-data"));
+            assert!(qemu.get_args().any(|arg| arg == "-drive"));
+        }
+    }
+}
+
+#[test]
 fn normalizes_ram_from_wizard_and_existing_config() {
     assert_eq!(normalize_ram("2").as_deref(), Some("2G"));
     assert_eq!(normalize_ram(" 512m ").as_deref(), Some("512M"));
@@ -642,11 +768,13 @@ fn normalizes_ram_from_wizard_and_existing_config() {
 fn reuses_saved_iso_until_disk_contains_data() {
     let directory = tempfile::tempdir().unwrap();
     let empty = directory.path().join("empty.qcow2");
-    execute(
+    run_disk_operation(
         Command::new("qemu-img")
             .args(["create", "-f", "qcow2"])
             .arg(&empty)
             .arg("1M"),
+        "Creando disco QCOW2",
+        false,
     )
     .unwrap();
     assert!(
@@ -658,11 +786,13 @@ fn reuses_saved_iso_until_disk_contains_data() {
     let raw = directory.path().join("data.raw");
     fs::write(&raw, [1; 512]).unwrap();
     let occupied = directory.path().join("with-data.qcow2");
-    execute(
+    run_disk_operation(
         Command::new("qemu-img")
             .args(["convert", "-f", "raw", "-O", "qcow2"])
             .arg(raw)
             .arg(&occupied),
+        "Creando disco de prueba",
+        false,
     )
     .unwrap();
     let iso = directory.path().join("installer.iso");

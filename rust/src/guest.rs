@@ -79,6 +79,27 @@ pub fn configured(cfg: &Value, path: &Path) -> &'static Guest {
 }
 
 impl Guest {
+    pub fn agent_install_steps(&self) -> [&'static str; 2] {
+        let install = match self.name {
+            "Windows" => {
+                return [
+                    "Monta el ISO oficial virtio-win en Windows e instala el controlador VirtIO Serial.",
+                    "Ejecuta guest-agent/qemu-ga-x86_64.msi como administrador.",
+                ];
+            }
+            "Arch Linux" | "Manjaro" => "sudo pacman -S qemu-guest-agent",
+            "Ubuntu" | "Debian" | "Linux Mint" | "Pop!_OS" | "Kali Linux" => {
+                "sudo apt install qemu-guest-agent"
+            }
+            "Fedora" | "Rocky Linux" | "AlmaLinux" | "CentOS" | "Red Hat Enterprise Linux" => {
+                "sudo dnf install qemu-guest-agent"
+            }
+            "openSUSE" => "sudo zypper install qemu-guest-agent",
+            _ => "Instala qemu-guest-agent con el gestor de paquetes de tu distribución.",
+        };
+        [install, "sudo systemctl start qemu-guest-agent"]
+    }
+
     pub fn save(&self, cfg: &mut Value) {
         if self.name == "Windows" {
             cfg["guest"] = "Windows".into();

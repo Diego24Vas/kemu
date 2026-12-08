@@ -6,10 +6,122 @@ use crossterm::{
     style::{Color, Print, ResetColor, SetForegroundColor},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::io::{IsTerminal, Write};
+use std::{
+    io::{BufRead, BufReader, IsTerminal, Write},
+    process::{Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 use unicode_width::UnicodeWidthChar;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub(super) fn run_with_progress(
+    cmd: &mut Command,
+    title: &str,
+    reports_percentage: bool,
+) -> io::Result<Output> {
+    if !io::stdout().is_terminal() {
+        return cmd.output();
+    }
+    with_progress(
+        title,
+        reports_percentage,
+        |updates| {
+            if !reports_percentage {
+                return cmd.output();
+            }
+            let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+            let stdout = child.stdout.take().unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    for record in BufReader::new(stdout)
+                        .split(b'\r')
+                        .map_while(std::result::Result::ok)
+                    {
+                        if let Some(value) = std::str::from_utf8(&record)
+                            .ok()
+                            .and_then(|line| line.trim().strip_prefix('('))
+                            .and_then(|line| line.strip_suffix("/100%)"))
+                            .and_then(|line| line.parse::<f64>().ok())
+                            .filter(|value| (0. ..=100.).contains(value))
+                        {
+                            let _ = updates.send(value);
+                        }
+                    }
+                });
+                child.wait_with_output()
+            })
+        },
+        |output| output.as_ref().is_ok_and(|output| output.status.success()),
+    )
+}
+
+pub(super) fn wait_with_progress<T: Send>(
+    title: &str,
+    work: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
+    if !io::stdout().is_terminal() {
+        return work();
+    }
+    with_progress(title, false, |_| work(), io::Result::is_ok)
+}
+
+fn with_progress<T: Send>(
+    title: &str,
+    reports_percentage: bool,
+    work: impl FnOnce(&mpsc::Sender<f64>) -> T + Send,
+    succeeded: impl FnOnce(&T) -> bool,
+) -> T {
+    let (updates, progress) = mpsc::channel();
+    let started = Instant::now();
+    let draw = |percentage: Option<f64>| -> io::Result<()> {
+        let (width, _) = terminal::size()?;
+        let bar_width = usize::from(width.saturating_sub(10).clamp(1, 40));
+        let label = percentage.map_or_else(|| "En curso".into(), |p| format!("{p:5.1}%"));
+        let position = (started.elapsed().as_millis() / 100) as usize % bar_width;
+        let filled = percentage.map(|p| (p * bar_width as f64 / 100.).floor() as usize);
+        let bar: String = (0..bar_width)
+            .map(|i| {
+                if filled.map_or(i == position, |end| i < end) {
+                    '━'
+                } else {
+                    '─'
+                }
+            })
+            .collect();
+        execute!(
+            io::stdout(),
+            Print("\r"),
+            Clear(ClearType::CurrentLine),
+            SetForegroundColor(Color::Cyan),
+            Print(format!("[{bar}] {label}")),
+            ResetColor,
+        )
+    };
+    println!("{title}");
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || work(&updates));
+        let mut percentage = reports_percentage.then_some(0.);
+        let _ = draw(percentage);
+        loop {
+            match progress.recv_timeout(Duration::from_millis(100)) {
+                Ok(value) => percentage = Some(value.min(99.9)),
+                Err(mpsc::RecvTimeoutError::Timeout) if percentage.is_some() => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            let _ = draw(percentage);
+        }
+        let result = worker.join().unwrap();
+        if succeeded(&result) {
+            let _ = draw(Some(100.));
+        }
+        println!();
+        result
+    })
+}
 
 struct Screen;
 impl Screen {
@@ -77,6 +189,7 @@ fn machine_indicator(machine: Option<&session::Machine>) -> (&'static str, Color
 }
 
 type SnapshotList = std::result::Result<Vec<vm::Snapshot>, String>;
+const SNAPSHOTS_UNAVAILABLE: &str = "Snapshots de disco no disponibles.";
 
 fn snapshot_timezone() -> (jiff::tz::TimeZone, &'static str) {
     match jiff::tz::TimeZone::try_system() {
@@ -116,6 +229,7 @@ fn draw_snapshot_panel(
     (x, y, width, height): (u16, u16, u16, u16),
     snapshots: Option<&SnapshotList>,
     selected: Option<usize>,
+    unavailable_message: &str,
 ) -> io::Result<()> {
     let (zone, timezone_label) = snapshot_timezone();
     let title = match snapshots {
@@ -133,7 +247,7 @@ fn draw_snapshot_panel(
             let message = match snapshots {
                 Some(Ok(_)) => "Sin snapshots",
                 Some(Err(error)) => error,
-                None => "Apaga la VM para consultar el disco.",
+                None => unavailable_message,
             };
             for (row, line) in wrap_log(message, inner_width)
                 .iter()
@@ -226,6 +340,7 @@ fn draw_hardware_panels(
             (x, y + hw_height + gap, width, height - hw_height - gap),
             snapshots,
             None,
+            SNAPSHOTS_UNAVAILABLE,
         )?;
     }
     Ok(())
@@ -953,20 +1068,21 @@ fn port_panel_layout(height: u16) -> ([u16; 3], u16) {
 }
 
 const SNAPSHOT_BUTTONS: [Button; 4] = [
-    ("c Crear", "snapshot-create"),
-    ("↵ Restaurar", "snapshot-restore"),
-    ("Supr Eliminar", "snapshot-delete"),
-    ("F5 Actualizar", "refresh"),
+    ("Crear", "snapshot-create"),
+    ("Restaurar", "snapshot-restore"),
+    ("Eliminar", "snapshot-delete"),
+    ("Actualizar", "refresh"),
 ];
 
 #[derive(Clone, Copy, Default)]
 struct SnapshotSelection {
     index: usize,
-    button: Option<usize>,
+    button: usize,
 }
 
 fn snapshot_buttons(can_manage: bool, has_snapshots: bool) -> [bool; 4] {
-    [can_manage, has_snapshots, has_snapshots, true]
+    let can_modify_existing = can_manage && has_snapshots;
+    [can_manage, can_modify_existing, can_modify_existing, true]
 }
 
 fn details(
@@ -977,6 +1093,8 @@ fn details(
     ports: Option<usize>,
     port_scroll: &mut usize,
     snapshot_selection: Option<SnapshotSelection>,
+    snapshots_supported: bool,
+    setup_guest_agent: bool,
     snapshots: Option<&SnapshotList>,
     log_offset: Option<usize>,
     history: &[String],
@@ -1017,6 +1135,18 @@ fn details(
     label(&mut out, 0, 0, 1, icon, state_color)?;
     label(&mut out, 2, 0, w - 2, &title, Color::Cyan)?;
     label(&mut out, tab_x, tab_y, tab_width, tabs, Color::Cyan)?;
+    if !logs && !snapshots_supported {
+        let disabled_tab = "3 Snapshots";
+        let width = disabled_tab.len() as u16;
+        label(
+            &mut out,
+            tab_x + tab_width - width,
+            tab_y,
+            width,
+            disabled_tab,
+            Color::DarkGrey,
+        )?;
+    }
     let body_height = if logs { h - 4 } else { h - 8 };
     let rows = usize::from(body_height - 2);
     if logs {
@@ -1067,6 +1197,7 @@ fn details(
             (0, 2, w, body_height),
             snapshots,
             Some(selection.index),
+            "Apaga la VM para consultar el disco.",
         )?;
     } else if let Some(offset) = ports {
         let listeners = machine.and_then(|m| m.network().ports.as_ref());
@@ -1090,6 +1221,17 @@ fn details(
                 "Sin puertos TCP en escucha"
             };
             lines.push((Color::Grey, message.into()));
+            if setup_guest_agent && machine.is_some() && listeners.is_none() {
+                if panel_rows[0] >= 5 {
+                    lines.push((Color::Reset, String::new()));
+                }
+                lines.push((Color::DarkCyan, "── Instalación dentro de la VM".into()));
+                lines.extend(
+                    guest
+                        .agent_install_steps()
+                        .map(|step| (Color::White, format!("  {step}"))),
+                );
+            }
         } else {
             if panel_rows[0] >= 4 {
                 lines.push((
@@ -1135,7 +1277,15 @@ fn details(
                     ),
                 ));
             }
-            lines.push((Color::DarkCyan, format!("Proceso · TCP {}", list[selected])));
+            if lines.len() + 3 <= usize::from(panel_rows[0]) {
+                lines.push((Color::Reset, String::new()));
+            }
+            let detail_title = format!("── Proceso · TCP {} ", list[selected]);
+            let divider_width = usize::from(w - 4).saturating_sub(detail_title.chars().count());
+            lines.push((
+                Color::DarkCyan,
+                format!("{detail_title}{}", "─".repeat(divider_width)),
+            ));
             let mut found = false;
             for listener in network
                 .into_iter()
@@ -1150,7 +1300,7 @@ fn details(
                 lines.push((
                     Color::White,
                     format!(
-                        "{} · {} · PID {pid} · usuario {}",
+                        "  {} · {} · PID {pid} · usuario {}",
                         listener.address,
                         listener.process.as_deref().unwrap_or("—"),
                         listener.user.as_deref().unwrap_or("—")
@@ -1158,7 +1308,7 @@ fn details(
                 ));
             }
             if !found {
-                lines.push((Color::Grey, "Sin datos del proceso".into()));
+                lines.push((Color::Grey, "  Sin datos del proceso".into()));
             }
         }
         let mut nat_lines = Vec::new();
@@ -1241,7 +1391,7 @@ fn details(
                 &format!("[{title}]"),
                 if !enabled {
                     Color::DarkGrey
-                } else if selection.button == Some(i) {
+                } else if selection.button == i {
                     Color::Yellow
                 } else {
                     Color::Cyan
@@ -1266,7 +1416,9 @@ fn details(
             )?;
         }
     }
-    let notice = if status.is_empty() {
+    let notice = if snapshot_selection.is_some() && !logs && machine.is_some() {
+        "Apaga la VM para gestionar los snapshots."
+    } else if status.is_empty() {
         installation_status(machine, guest.name == "Windows")
     } else {
         status
@@ -1280,7 +1432,7 @@ fn details(
         if logs {
             "↑ ↓ desplazar   Esc volver"
         } else if snapshot_selection.is_some() {
-            "↑↓ lista · Tab/↵ acciones · Esc"
+            "↑↓ snapshot   ← → Tab seleccionar acción   Enter activar   Esc volver"
         } else if ports.is_some() {
             "n editor NAT   ↑↓ puerto   RePág/AvPág desplazar   Esc volver"
         } else {
@@ -1309,19 +1461,27 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     let mut status = String::new();
     loop {
         let disks = vm::inventory(home, p)?;
-        let guests: Vec<_> = disks
+        let (guests, features): (Vec<_>, Vec<_>) = disks
             .iter()
             .map(|path| {
                 let cfg = fs::File::open(path.with_extension("json"))
                     .ok()
                     .and_then(|file| serde_json::from_reader(file).ok())
                     .unwrap_or_default();
-                guest::configured(&cfg, path)
+                let supports_snapshots = vm::hardware_config(&cfg)
+                    .is_ok_and(|hardware| hardware.supports_disk_snapshots());
+                (
+                    guest::configured(&cfg, path),
+                    (supports_snapshots, cfg["setup_guest_agent"] == true),
+                )
             })
-            .collect();
-        selected = selected.min(disks.len().saturating_sub(1));
+            .unzip();
+        selected = detail
+            .as_ref()
+            .and_then(|path| disks.iter().position(|disk| disk == path))
+            .unwrap_or_else(|| selected.min(disks.len().saturating_sub(1)));
         let screen = Screen::enter()?;
-        let mut snapshot_cache: Option<(PathBuf, SnapshotList)> = None;
+        let mut snapshot_cache: Option<((PathBuf, bool), SnapshotList)> = None;
         let action = loop {
             sessions.retain(|path, m| {
                 if m.finished() {
@@ -1348,15 +1508,23 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     sessions.insert(path.clone(), machine);
                 }
             }
+            let (snapshots_supported, setup_guest_agent) =
+                features.get(selected).copied().unwrap_or_default();
+            if !snapshots_supported {
+                snapshot_selection = None;
+            }
             let current_path = detail.as_ref().or_else(|| disks.get(selected));
-            if let Some(path) = current_path.filter(|path| !sessions.contains_key(*path)) {
+            if let Some(path) = current_path.filter(|_| snapshots_supported) {
+                let running = sessions.contains_key(path);
                 if snapshot_cache
                     .as_ref()
-                    .is_none_or(|(cached, _)| cached != path)
+                    .is_none_or(|((cached, was_running), _)| {
+                        cached != path || *was_running != running
+                    })
                 {
                     snapshot_cache = Some((
-                        path.clone(),
-                        vm::snapshots(path)
+                        (path.clone(), running),
+                        vm::snapshots(path, running)
                             .map_err(|error| format!("No se pudo leer el disco: {error}")),
                     ));
                 }
@@ -1366,7 +1534,6 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             let snapshots = snapshot_cache.as_ref().map(|(_, snapshots)| snapshots);
             if let Some(path) = detail.as_ref() {
                 if let Some(i) = disks.iter().position(|p| p == path) {
-                    selected = i;
                     button = button.min(buttons(sessions.get(path).map(|m| m.paused())).len() - 1);
                     details(
                         guests[i],
@@ -1376,6 +1543,8 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         ports,
                         &mut port_scroll,
                         snapshot_selection,
+                        snapshots_supported,
+                        setup_guest_agent,
                         snapshots,
                         logs.then_some(log_offset),
                         archive.get(path).map(Vec::as_slice).unwrap_or_default(),
@@ -1448,11 +1617,16 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         continue;
                     }
                     KeyCode::Char('3') => {
-                        ports = None;
-                        snapshot_selection = Some(SnapshotSelection::default());
+                        if snapshots_supported {
+                            ports = None;
+                            snapshot_selection = Some(SnapshotSelection {
+                                index: 0,
+                                button: if machine.is_none() { 0 } else { 3 },
+                            });
+                        }
                         continue;
                     }
-                    KeyCode::F(5) => break "refresh",
+                    KeyCode::F(5) if snapshot_selection.is_none() => break "refresh",
                     _ if snapshot_selection.is_some() => {
                         let selection = snapshot_selection.as_mut().unwrap();
                         let len = snapshots
@@ -1462,29 +1636,25 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         let enabled = snapshot_buttons(machine.is_none(), len > 0);
                         match key.code {
                             KeyCode::Up | KeyCode::Down => {
-                                if selection.button.take().is_none() {
-                                    selection.index = if key.code == KeyCode::Up {
-                                        selection.index.saturating_sub(1)
-                                    } else {
-                                        (selection.index + 1).min(len.saturating_sub(1))
-                                    };
-                                }
+                                selection.index = if key.code == KeyCode::Up {
+                                    selection.index.saturating_sub(1)
+                                } else {
+                                    (selection.index + 1).min(len.saturating_sub(1))
+                                };
                             }
-                            KeyCode::Tab | KeyCode::Right => {
-                                let start = selection.button.map_or(0, |button| button + 1);
-                                selection.button = (start..enabled.len()).find(|&i| enabled[i]);
+                            KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left => {
+                                let current = selection.button;
+                                let forward = matches!(key.code, KeyCode::Tab | KeyCode::Right);
+                                selection.button = (1..=enabled.len())
+                                    .map(|step| {
+                                        let offset = if forward { step } else { enabled.len() - step };
+                                        (current + offset) % enabled.len()
+                                    })
+                                    .find(|&i| enabled[i])
+                                    .unwrap_or(current);
                             }
-                            KeyCode::BackTab | KeyCode::Left => {
-                                let end = selection.button.unwrap_or(enabled.len());
-                                selection.button = (0..end).rev().find(|&i| enabled[i]);
-                            }
-                            KeyCode::Char('c') if enabled[0] => break SNAPSHOT_BUTTONS[0].1,
-                            KeyCode::Delete if enabled[2] => break SNAPSHOT_BUTTONS[2].1,
-                            KeyCode::Enter => {
-                                let button = selection.button.unwrap_or(1);
-                                if enabled[button] {
-                                    break SNAPSHOT_BUTTONS[button].1;
-                                }
+                            KeyCode::Enter if enabled[selection.button] => {
+                                break SNAPSHOT_BUTTONS[selection.button].1;
                             }
                             _ => (),
                         }
@@ -2516,6 +2686,7 @@ fn setting_icon(name: &str) -> &'static str {
         "Firmware" => "",
         "Secure Boot" => "",
         "TPM 2.0" => "",
+        "Agente invitado" => "",
         _ => "",
     }
 }
@@ -2536,6 +2707,7 @@ pub(super) fn creation_form(
         }
     }
     let _restore = Restore;
+    const AGENT_FIELD: usize = 10;
     let names = [
         "Nombre",
         "Sistema invitado",
@@ -2547,16 +2719,17 @@ pub(super) fn creation_form(
         "Firmware",
         "Secure Boot",
         "TPM 2.0",
+        "Agente invitado",
     ];
     let mut values = [
-        "", "Linux", "2", "2", "NAT", "br0", "20", "BIOS", "No", "No",
+        "", "Linux", "2", "2", "NAT", "br0", "20", "BIOS", "No", "No", "Sí",
     ]
     .map(String::from);
     let mut ram_unit = 'G';
     let options: Vec<_> = guest::OPTIONS.iter().map(|g| g.name).collect();
     let initial = image.map(guest::detect).unwrap_or(&guest::OPTIONS[0]);
     values[1] = initial.name.into();
-    let windows_defaults = |v: &mut [String; 10]| {
+    let windows_defaults = |v: &mut [String]| {
         let modern = v[1] == "Windows" && !import;
         v[7] = if modern { "UEFI (OVMF)" } else { "BIOS" }.into();
         v[8] = if modern { "Sí" } else { "No" }.into();
@@ -2576,6 +2749,12 @@ pub(super) fn creation_form(
     let mut replace = true;
     let mut error = "";
     loop {
+        let hardware = session::Hardware {
+            uefi: values[7] != "BIOS",
+            secure_boot: values[7] != "BIOS" && values[8] == "Sí",
+            tpm2: values[9] == "Sí",
+        };
+        let snapshots_unavailable = !hardware.supports_disk_snapshots();
         let locked = |i| match i {
             8 if values[7] == "BIOS" => Some("requiere UEFI"),
             9 if !cfg!(target_os = "linux") => Some("requiere Linux"),
@@ -2585,7 +2764,9 @@ pub(super) fn creation_form(
             .filter(|&i| {
                 (i != 5 || values[4] == "Bridge")
                     && (i != 6 || !import)
-                    && (!import || i < 7 || (values[1] == "Windows" && locked(i).is_none()))
+                    && (!import
+                        || i < 7
+                        || (i < AGENT_FIELD && values[1] == "Windows" && locked(i).is_none()))
             })
             .collect();
         let fields: Vec<_> = displayed
@@ -2597,12 +2778,41 @@ pub(super) fn creation_form(
         let (w, h) = terminal::size()?;
         let mut out = io::stdout().lock();
         queue!(out, Hide, Clear(ClearType::All))?;
-        let min_height = (displayed.len() as u16 + 11).max(18);
+        let guest = guest::OPTIONS
+            .iter()
+            .find(|guest| guest.name == values[1])
+            .unwrap();
+        let mut info = Vec::new();
+        if !import && values[AGENT_FIELD] == "Sí" {
+            info.push((
+                Color::Cyan,
+                "Si hace falta instalar el agente dentro de la VM:",
+            ));
+            info.extend(guest.agent_install_steps().map(|step| (Color::White, step)));
+        }
+        if snapshots_unavailable {
+            info.push((Color::Yellow, SNAPSHOTS_UNAVAILABLE));
+        }
+        let info: Vec<_> = info
+            .into_iter()
+            .flat_map(|(color, text)| {
+                wrap_log(text, w.saturating_sub(4).max(1))
+                    .into_iter()
+                    .map(move |line| (color, line))
+            })
+            .collect();
+        let info_height = if info.is_empty() {
+            0
+        } else {
+            info.len() as u16 + 2
+        };
+        let form_height = displayed.len() as u16 + 2;
+        let gap = u16::from(info_height > 0 && h > 2 + form_height + info_height + 3);
+        let content_height = form_height + gap + info_height;
+        let compact = h < 6 + content_height + 3;
+        let form_y = if compact { 2 } else { 6 };
+        let min_height = (form_y + content_height + 3).max(18);
         if w >= 38 && h >= min_height {
-            let guest = guest::OPTIONS
-                .iter()
-                .find(|guest| guest.name == values[1])
-                .unwrap();
             label(
                 &mut out,
                 0,
@@ -2615,41 +2825,43 @@ pub(super) fn creation_form(
                 },
                 Color::Cyan,
             )?;
+            if !compact {
+                panel(
+                    &mut out,
+                    0,
+                    2,
+                    w,
+                    4,
+                    "\u{f0a0} Almacenamiento",
+                    Color::DarkCyan,
+                )?;
+                let source = image
+                    .map(|p| format!("{} {}", initial.icon, p.display()))
+                    .unwrap_or_else(|| "Sin ISO".into());
+                label(&mut out, 2, 3, w - 4, &source, Color::White)?;
+                let target = directory.join(format!(
+                    "{}.qcow2",
+                    if values[0].is_empty() {
+                        "<nombre>"
+                    } else {
+                        &values[0]
+                    }
+                ));
+                label(
+                    &mut out,
+                    2,
+                    4,
+                    w - 4,
+                    &format!("{} {}", guest.icon, target.display()),
+                    Color::DarkGrey,
+                )?;
+            }
             panel(
                 &mut out,
                 0,
-                2,
+                form_y,
                 w,
-                4,
-                "\u{f0a0} Almacenamiento",
-                Color::DarkCyan,
-            )?;
-            let source = image
-                .map(|p| format!("{} {}", initial.icon, p.display()))
-                .unwrap_or_else(|| "Sin ISO".into());
-            label(&mut out, 2, 3, w - 4, &source, Color::White)?;
-            let target = directory.join(format!(
-                "{}.qcow2",
-                if values[0].is_empty() {
-                    "<nombre>"
-                } else {
-                    &values[0]
-                }
-            ));
-            label(
-                &mut out,
-                2,
-                4,
-                w - 4,
-                &format!("{} {}", guest.icon, target.display()),
-                Color::DarkGrey,
-            )?;
-            panel(
-                &mut out,
-                0,
-                6,
-                w,
-                displayed.len() as u16 + 2,
+                form_height,
                 "\u{f013} Configuración",
                 Color::DarkBlue,
             )?;
@@ -2679,7 +2891,7 @@ pub(super) fn creation_form(
                 label(
                     &mut out,
                     2,
-                    7 + row as u16,
+                    form_y + 1 + row as u16,
                     w - 4,
                     &format!(
                         "{prefix} {} {:label_width$} {display}{suffix}",
@@ -2694,6 +2906,21 @@ pub(super) fn creation_form(
                         Color::White
                     },
                 )?;
+            }
+            if info_height > 0 {
+                let info_y = form_y + form_height + gap;
+                panel(
+                    &mut out,
+                    0,
+                    info_y,
+                    w,
+                    info_height,
+                    "Información",
+                    Color::DarkCyan,
+                )?;
+                for (row, (color, line)) in info.iter().enumerate() {
+                    label(&mut out, 2, info_y + 1 + row as u16, w - 4, line, *color)?;
+                }
             }
             label(
                 &mut out,
@@ -2749,7 +2976,7 @@ pub(super) fn creation_form(
         let choices: &[&str] = match field {
             Some(1) => &options,
             Some(7) => &["BIOS", "UEFI (OVMF)"],
-            Some(8 | 9) => &["Sí", "No"],
+            Some(8 | 9 | AGENT_FIELD) => &["Sí", "No"],
             Some(4) => &["NAT", "Ninguna", "Bridge"],
             _ => &[],
         };
@@ -2793,7 +3020,10 @@ pub(super) fn creation_form(
                     .unwrap()
                     .save(&mut config);
                 if !import || values[1] == "Windows" {
-                    config["hardware"] = serde_json::json!({"uefi":values[7]!="BIOS","secure_boot":values[7]!="BIOS" && values[8]=="Sí","tpm2":values[9]=="Sí"});
+                    config["hardware"] = serde_json::to_value(hardware)?;
+                }
+                if !import {
+                    config["setup_guest_agent"] = (values[AGENT_FIELD] == "Sí").into();
                 }
                 if values[4] == "Bridge" {
                     config["nombre_bridge"] = values[5].trim().into();
@@ -2859,6 +3089,10 @@ pub(super) fn creation_form(
             _ => (),
         }
     }
+}
+
+pub(super) fn clear_creation_form() -> io::Result<()> {
+    execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))
 }
 
 pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<serde_json::Value>> {

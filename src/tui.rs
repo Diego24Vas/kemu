@@ -366,6 +366,9 @@ impl SnapshotMeasurement {
 
 const SNAPSHOTS_UNAVAILABLE: &str = "Snapshots de disco no disponibles.";
 const AGENT_INSTALL_HELP: &str = "Si hace falta instalar el agente dentro de la VM:";
+const COPY_AGENT_BUTTON: &str = "[F3 Copiar comando]";
+const CLIPBOARD_HELP: &str =
+    "Texto en ambos sentidos · requiere spice-vdagent o SPICE Guest Tools.";
 
 fn snapshot_timezone() -> (jiff::tz::TimeZone, &'static str) {
     match jiff::tz::TimeZone::try_system() {
@@ -1463,6 +1466,48 @@ fn snapshot_buttons(can_manage: bool, has_snapshots: bool) -> [bool; 4] {
     [can_manage, can_modify_existing, can_modify_existing, true]
 }
 
+fn clipboard_tool(program: &str, args: &[&str], text: &str, stdout: Stdio) -> io::Result<Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()?;
+    let written = child.stdin.take().unwrap().write_all(text.as_bytes());
+    let output = child.wait_with_output()?;
+    written?;
+    Ok(output)
+}
+
+fn copy_agent_command(text: &str) -> io::Result<&'static str> {
+    let copy = |program, args: &[&str]| {
+        clipboard_tool(program, args, text, Stdio::null())
+            .is_ok_and(|output| output.status.success())
+    };
+    #[cfg(windows)]
+    let copied = copy("clip.exe", &[]);
+    #[cfg(unix)]
+    let copied = (env::var_os("WAYLAND_DISPLAY").is_some() && copy("wl-copy", &[]))
+        || (env::var_os("DISPLAY").is_some()
+            && (copy("xclip", &["-selection", "clipboard"])
+                || copy("xsel", &["--clipboard", "--input"])))
+        || (cfg!(target_os = "macos") && copy("pbcopy", &[]));
+    if copied {
+        return Ok("Comando copiado al portapapeles.");
+    }
+    let encoded = clipboard_tool("base64", &[], text, Stdio::piped())?;
+    if !encoded.status.success() {
+        return Err(io::Error::other(
+            "No se pudo preparar el texto para copiar.",
+        ));
+    }
+    let encoded: String = String::from_utf8_lossy(&encoded.stdout).lines().collect();
+    let mut out = io::stdout().lock();
+    write!(out, "\x1b]52;c;{encoded}\x1b\\")?;
+    out.flush()?;
+    Ok("Comando enviado al portapapeles de la terminal.")
+}
+
 fn details(
     guest: &guest::Guest,
     path: &Path,
@@ -1601,6 +1646,9 @@ fn details(
                         .agent_install_steps()
                         .map(|step| (Color::White, format!("  {step}"))),
                 );
+                if guest.agent_install_command().is_some() {
+                    lines.push((Color::Cyan, format!("  {COPY_AGENT_BUTTON}")));
+                }
             }
         } else {
             if panel_rows[0] >= 4 {
@@ -2164,6 +2212,18 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         continue;
                     }
                     KeyCode::Char('n') if ports.is_some() => break "nat",
+                    KeyCode::F(3) if ports.is_some() => {
+                        if machine
+                            .is_some_and(|m| m.network().ports.as_ref().is_none_or(Vec::is_empty))
+                            && let Some(command) = guests[selected].agent_setup_command()
+                        {
+                            status = match copy_agent_command(&command) {
+                                Ok(message) => message.into(),
+                                Err(error) => format!("No se pudo copiar el comando: {error}"),
+                            };
+                        }
+                        continue;
+                    }
                     KeyCode::PageDown | KeyCode::PageUp if ports.is_some() => {
                         let (rows, _) = port_panel_layout(terminal::size()?.1.saturating_sub(8));
                         let step = usize::from(rows[1]);
@@ -3393,6 +3453,7 @@ fn setting_icon(name: &str) -> &'static str {
         "Secure Boot" => "",
         "TPM 2.0" => "",
         "Agente invitado" => "",
+        "Portapapeles" => "",
         _ => "",
     }
 }
@@ -3414,6 +3475,7 @@ pub(super) fn creation_form(
     }
     let _restore = Restore;
     const AGENT_FIELD: usize = 10;
+    const CLIPBOARD_FIELD: usize = 11;
     let names = [
         "Nombre",
         "Sistema invitado",
@@ -3426,9 +3488,10 @@ pub(super) fn creation_form(
         "Secure Boot",
         "TPM 2.0",
         "Agente invitado",
+        "Portapapeles",
     ];
     let mut values = [
-        "", "Linux", "2", "2", "NAT", "br0", "20", "BIOS", "No", "No", "Sí",
+        "", "Linux", "2", "2", "NAT", "br0", "20", "BIOS", "No", "No", "Sí", "No",
     ]
     .map(String::from);
     let mut ram_unit = 'G';
@@ -3472,6 +3535,7 @@ pub(super) fn creation_form(
                     && (i != 6 || !import)
                     && (!import
                         || i < 7
+                        || i == CLIPBOARD_FIELD
                         || (i < AGENT_FIELD && values[1] == "Windows" && locked(i).is_none()))
             })
             .collect();
@@ -3638,7 +3702,12 @@ pub(super) fn creation_form(
                     Color::Cyan
                 },
             )?;
-            label(&mut out, 0, h - 2, w, error, Color::Yellow)?;
+            let hint = if error.is_empty() && field == Some(CLIPBOARD_FIELD) {
+                CLIPBOARD_HELP
+            } else {
+                error
+            };
+            label(&mut out, 0, h - 2, w, hint, Color::Yellow)?;
             label(
                 &mut out,
                 0,
@@ -3672,7 +3741,7 @@ pub(super) fn creation_form(
         let choices: &[&str] = match field {
             Some(1) => &options,
             Some(7) => &["BIOS", "UEFI (OVMF)"],
-            Some(8 | 9 | AGENT_FIELD) => &["Sí", "No"],
+            Some(8 | 9 | AGENT_FIELD | CLIPBOARD_FIELD) => &["Sí", "No"],
             Some(4) => &["NAT", "Ninguna", "Bridge"],
             _ => &[],
         };
@@ -3710,6 +3779,7 @@ pub(super) fn creation_form(
                 }
                 let mut config =
                     serde_json::json!({"ram":ram,"cpu":values[3],"tipo_conexion":values[4]});
+                config["clipboard"] = (values[CLIPBOARD_FIELD] == "Sí").into();
                 guest::OPTIONS
                     .iter()
                     .find(|g| g.name == values[1])
@@ -3793,6 +3863,7 @@ pub(super) fn clear_creation_form() -> io::Result<()> {
 
 pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<serde_json::Value>> {
     let _screen = Screen::enter()?;
+    const CLIPBOARD_FIELD: usize = 10;
     let names = [
         "RAM",
         "vCPU",
@@ -3804,6 +3875,7 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
         "TPM 2.0",
         "Nombre",
         "Disco (GiB)",
+        "Portapapeles",
     ];
     let guests: Vec<_> = guest::OPTIONS.iter().map(|item| item.name).collect();
     let hw = &cfg["hardware"];
@@ -3838,6 +3910,12 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
             .and_then(|info| info["virtual-size"].as_u64())
             .map(|bytes| format!("{}", bytes as f64 / 1073741824.0))
             .unwrap_or_else(|| "—".into()),
+        if cfg["clipboard"] == true {
+            "Sí"
+        } else {
+            "No"
+        }
+        .into(),
     ];
     let mut draft = original.clone();
     let mut cursor = 1usize;
@@ -3845,7 +3923,7 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
     let mut review = false;
     let mut message = "";
     loop {
-        let order = [8, 4, 0, 1, 2, 3, 9, 5, 6, 7];
+        let order = [8, 4, 0, 1, 2, 3, 9, 5, 6, 7, CLIPBOARD_FIELD];
         let locked = |i| match i {
             8 | 9 => Some("solo lectura"),
             3 if !draft[2].contains("Bridge") => Some("requiere Bridge"),
@@ -3936,7 +4014,7 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
                     let lock = locked(i);
                     let suffix = if let Some(reason) = lock {
                         format!("  · {reason}")
-                    } else if matches!(i, 2 | 4 | 5 | 6 | 7) {
+                    } else if matches!(i, 2 | 4 | 5 | 6 | 7 | CLIPBOARD_FIELD) {
                         "  ‹ ›".into()
                     } else {
                         String::new()
@@ -3989,8 +4067,12 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
             )?;
             let hint = if !message.is_empty() {
                 message
-            } else if review && changes.iter().any(|i| *i >= 4) {
+            } else if review && changes.iter().any(|i| (4..=7).contains(i)) {
                 "Cambiar el sistema o el firmware puede afectar el arranque."
+            } else if review && changes.contains(&CLIPBOARD_FIELD) {
+                "El portapapeles se aplica al próximo arranque."
+            } else if field == Some(CLIPBOARD_FIELD) {
+                CLIPBOARD_HELP
             } else if field == Some(0) {
                 "RAM: 2G equivale a 2 GiB. También puedes escribir 512M."
             } else if matches!(field, Some(1 | 3)) {
@@ -4057,6 +4139,7 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
                     5 => updated["hardware"]["uefi"] = (draft[5] == "UEFI").into(),
                     6 => updated["hardware"]["secure_boot"] = (draft[6] == "Sí").into(),
                     7 => updated["hardware"]["tpm2"] = (draft[7] == "Sí").into(),
+                    CLIPBOARD_FIELD => updated["clipboard"] = (draft[i] == "Sí").into(),
                     _ => unreachable!(),
                 }
             }
@@ -4066,7 +4149,7 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
             Some(2) => &["NAT", "Bridge", "Ninguna"],
             Some(4) => &guests,
             Some(5) => &["BIOS", "UEFI"],
-            Some(6 | 7) => &["No", "Sí"],
+            Some(6 | 7 | CLIPBOARD_FIELD) => &["No", "Sí"],
             _ => &[],
         };
         message = "";

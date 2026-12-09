@@ -727,6 +727,10 @@ fn start(
     let ram = normalize_ram(cfg["ram"].as_str().unwrap_or("2G"))
         .ok_or("RAM inválida en la configuración. Corrígela con kemu edit.")?;
     let exe = "qemu-system-x86_64";
+    let clipboard = cfg["clipboard"] == true;
+    if clipboard {
+        session::check_clipboard(exe)?;
+    }
     let accel = if cfg!(windows) { "whpx" } else { "kvm" };
     let available = accelerator_available(exe, accel)?;
     let selected = if available {
@@ -854,6 +858,7 @@ fn start(
             &cmd,
             win,
             hw,
+            clipboard,
             &key,
             lock,
             iso.is_some(),

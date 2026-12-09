@@ -7,6 +7,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufReader, IsTerminal, Write},
     process::{Command, Output, Stdio},
     sync::mpsc,
@@ -288,7 +289,83 @@ fn machine_indicator(machine: Option<&session::Machine>) -> (&'static str, Color
 }
 
 type SnapshotList = std::result::Result<Vec<vm::Snapshot>, String>;
+
+#[derive(Default)]
+struct DiskSummary {
+    capacity: Option<u64>,
+    occupied: Option<u64>,
+    usage_sampled_at: Option<Instant>,
+    snapshots: Option<SnapshotList>,
+    snapshot_sizes: Vec<Option<u64>>,
+}
+
+impl DiskSummary {
+    fn read(path: &Path, running: bool, snapshots_supported: bool) -> Self {
+        let info = vm::read_disk_info(path, running);
+        let snapshots = snapshots_supported.then(|| {
+            info.as_ref()
+                .map_err(ToString::to_string)
+                .and_then(|info| vm::snapshots_from_info(info).map_err(|error| error.to_string()))
+                .map_err(|error| format!("No se pudo leer el disco: {error}"))
+        });
+        let info = info.unwrap_or_default();
+        Self {
+            capacity: info["virtual-size"].as_u64(),
+            occupied: info["actual-size"].as_u64(),
+            usage_sampled_at: Some(Instant::now()),
+            snapshots,
+            snapshot_sizes: Vec::new(),
+        }
+    }
+
+    fn refresh_live_usage(&mut self, path: &Path) {
+        const DISK_REFRESH: Duration = Duration::from_secs(5);
+        if self
+            .usage_sampled_at
+            .is_some_and(|sample| sample.elapsed() < DISK_REFRESH)
+        {
+            return;
+        }
+        self.usage_sampled_at = Some(Instant::now());
+        if let Ok(info) = vm::read_disk_info(path, true) {
+            self.capacity = info["virtual-size"].as_u64();
+            self.occupied = info["actual-size"].as_u64();
+        }
+    }
+
+    fn next_snapshot(&self) -> Option<&vm::Snapshot> {
+        self.snapshots
+            .as_ref()?
+            .as_ref()
+            .ok()?
+            .get(self.snapshot_sizes.len())
+    }
+}
+
+struct SnapshotMeasurement {
+    path: PathBuf,
+    snapshot: vm::Snapshot,
+    result: mpsc::Receiver<Option<u64>>,
+}
+
+impl SnapshotMeasurement {
+    fn start(path: &Path, snapshot: &vm::Snapshot) -> Self {
+        let disk = path.to_owned();
+        let id = snapshot.id.clone();
+        let (send, result) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = send.send(vm::snapshot_export_size(&disk, &id));
+        });
+        Self {
+            path: path.to_owned(),
+            snapshot: snapshot.clone(),
+            result,
+        }
+    }
+}
+
 const SNAPSHOTS_UNAVAILABLE: &str = "Snapshots de disco no disponibles.";
+const AGENT_INSTALL_HELP: &str = "Si hace falta instalar el agente dentro de la VM:";
 
 fn snapshot_timezone() -> (jiff::tz::TimeZone, &'static str) {
     match jiff::tz::TimeZone::try_system() {
@@ -304,6 +381,28 @@ fn snapshot_date(seconds: u32, zone: &jiff::tz::TimeZone) -> String {
         .to_zoned(zone.clone())
         .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
+}
+
+fn snapshot_age(seconds: u32, now: i64) -> String {
+    let elapsed = now.saturating_sub(i64::from(seconds));
+    match elapsed {
+        ..=0 => "ahora".into(),
+        1..=59 => format!("hace {elapsed} s"),
+        60..=3599 => format!("hace {} min", elapsed / 60),
+        3600..=86399 => format!("hace {} h", elapsed / 3600),
+        86400..=172799 => "hace 1 día".into(),
+        _ => format!("hace {} días", elapsed / 86400),
+    }
+}
+
+#[test]
+fn formats_snapshot_age() {
+    assert_eq!(snapshot_age(100, 99), "ahora");
+    assert_eq!(snapshot_age(0, 59), "hace 59 s");
+    assert_eq!(snapshot_age(100, 220), "hace 2 min");
+    assert_eq!(snapshot_age(0, 3600), "hace 1 h");
+    assert_eq!(snapshot_age(0, 86400), "hace 1 día");
+    assert_eq!(snapshot_age(0, 259200), "hace 3 días");
 }
 
 #[test]
@@ -326,15 +425,20 @@ fn formats_snapshot_creation_in_selected_timezone() {
 fn draw_snapshot_panel(
     out: &mut impl Write,
     (x, y, width, height): (u16, u16, u16, u16),
-    snapshots: Option<&SnapshotList>,
+    disk: &DiskSummary,
     selected: Option<usize>,
     unavailable_message: &str,
 ) -> io::Result<()> {
-    let (zone, timezone_label) = snapshot_timezone();
-    let title = match snapshots {
-        Some(Ok(list)) => format!("Snapshots ({}) · {timezone_label}", list.len()),
-        _ => format!("Snapshots · {timezone_label}"),
+    let timezone = selected.map(|_| snapshot_timezone());
+    let snapshots = disk.snapshots.as_ref();
+    let mut title = match snapshots {
+        Some(Ok(list)) => format!("Snapshots ({})", list.len()),
+        _ => "Snapshots".into(),
     };
+    if let Some((_, timezone_label)) = &timezone {
+        title.push_str(" · ");
+        title.push_str(timezone_label);
+    }
     panel(out, x, y, width, height, &title, Color::DarkBlue)?;
     let inner_width = width - 4;
     let padding = u16::from(height >= 6);
@@ -365,35 +469,53 @@ fn draw_snapshot_panel(
             return Ok(());
         }
     };
-    let compact = inner_width < 46 && content_rows >= 2;
-    let stride = if compact { 2 } else { 1 };
+    let now = jiff::Timestamp::now().as_second();
+    let time_width = if timezone.is_some() { 19 } else { 16 };
+    let size_column_width = 14;
+    let compact = inner_width < time_width + size_column_width + 12;
+    let stride = if compact && content_rows >= 2 { 2 } else { 1 };
     let visible = usize::from(content_rows / stride);
     let selected = selected.map(|index| index.min(list.len() - 1));
     let first = selected.map_or(0, |index| (index + 1).saturating_sub(visible));
-    for (row, snapshot) in list.iter().skip(first).take(visible).enumerate() {
-        let active = selected == Some(first + row);
+    for (index, snapshot) in list.iter().enumerate().skip(first).take(visible) {
+        let active = selected == Some(index);
         let marker = if active { "›" } else { " " };
         let color = if active { Color::Yellow } else { Color::White };
-        let date = snapshot_date(snapshot.date_sec, &zone);
-        let row = content_y + row as u16 * stride;
-        if compact {
-            label(
-                out,
-                x + 2,
-                row,
-                inner_width,
-                &format!("{marker} {}", snapshot.name),
-                color,
-            )?;
-            label(out, x + 2, row + 1, inner_width, &date, Color::Grey)?;
+        let time = match &timezone {
+            Some((zone, _)) => snapshot_date(snapshot.date_sec, zone),
+            None => snapshot_age(snapshot.date_sec, now),
+        };
+        let row = content_y + (index - first) as u16 * stride;
+        let size = match disk.snapshot_sizes.get(index) {
+            Some(Some(bytes)) => format!("≈{}", disk_size(Some(*bytes))),
+            Some(None) => "—".into(),
+            None => "…".into(),
+        };
+        let size_width = unicode_width::UnicodeWidthStr::width(size.as_str()) as u16;
+        let size_offset = if compact {
+            inner_width.saturating_sub(size_width)
         } else {
+            inner_width - time_width - size_column_width
+        };
+        label(
+            out,
+            x + 2,
+            row,
+            size_offset.saturating_sub(2),
+            &format!("{marker} {}", snapshot.name),
+            color,
+        )?;
+        label(out, x + 2 + size_offset, row, size_width, &size, color)?;
+        if stride == 2 {
+            label(out, x + 4, row + 1, inner_width - 2, &time, Color::Grey)?;
+        } else if !compact {
             label(
                 out,
-                x + 2,
+                x + 2 + inner_width - time_width,
                 row,
-                inner_width,
-                &format!("{marker} {date}    {}", snapshot.name),
-                color,
+                time_width,
+                &time,
+                Color::Grey,
             )?;
         }
     }
@@ -405,16 +527,16 @@ fn draw_hardware_panels(
     guest: &guest::Guest,
     path: &Path,
     (x, y, width, height): (u16, u16, u16, u16),
-    snapshots: Option<&SnapshotList>,
+    disk: &DiskSummary,
 ) -> io::Result<()> {
     let gap = u16::from(height >= 11) + u16::from(height >= 16);
     let available = height - gap;
-    let hw_height = if available >= 10 {
-        (u32::from(available) * 3 / 5) as u16
+    let hw_height = if available >= 13 {
+        ((u32::from(available) * 3 / 5) as u16).max(9)
     } else {
         height
     };
-    let padding = u16::from(hw_height >= 9);
+    let padding = u16::from(hw_height >= 11);
     panel(
         out,
         x,
@@ -428,6 +550,7 @@ fn draw_hardware_panels(
         out,
         guest,
         path,
+        disk,
         x + 2,
         y + 1 + padding,
         width - 4,
@@ -437,7 +560,7 @@ fn draw_hardware_panels(
         draw_snapshot_panel(
             out,
             (x, y + hw_height + gap, width, height - hw_height - gap),
-            snapshots,
+            disk,
             None,
             SNAPSHOTS_UNAVAILABLE,
         )?;
@@ -452,7 +575,7 @@ fn draw(
     selected: usize,
     status: &str,
     sessions: &session::Sessions,
-    snapshots: Option<&SnapshotList>,
+    disk: &DiskSummary,
     update_notice: Option<&str>,
 ) -> Result<()> {
     let (w, h) = terminal::size()?;
@@ -544,16 +667,32 @@ fn draw(
             label(&mut out, 5, y, split - 6, &display, color)?;
         }
         if let Some(machine) = active {
-            draw_ip(&mut out, machine, split + 2, content_top, w - split - 4)?;
+            let x = split + 2;
+            let width = w - split - 4;
+            let metric_rows = rows.saturating_sub(1);
+            let disk_rows = if metric_rows >= 9 && width >= 34 {
+                4
+            } else if metric_rows >= 5 {
+                2
+            } else {
+                0
+            };
+            draw_ip(&mut out, machine, x, content_top, width)?;
             draw_metrics(
                 &mut out,
                 machine,
-                split + 2,
+                x,
                 content_top + 1,
-                w - split - 4,
-                rows.saturating_sub(1),
+                width,
+                metric_rows - disk_rows,
                 3,
             )?;
+            let disk_y = content_top + (rows - disk_rows) as u16;
+            match disk_rows {
+                4 => draw_disk_usage(&mut out, disk, x, disk_y, width)?,
+                2 => draw_disk_usage_bar(&mut out, disk, x, disk_y, width)?,
+                _ => (),
+            }
         } else if let Some(path) = disks.get(selected) {
             let gutter = u16::from(w >= 60);
             draw_hardware_panels(
@@ -561,7 +700,7 @@ fn draw(
                 guests[selected],
                 path,
                 (split + gutter, panel_top, w - split - gutter, height),
-                snapshots,
+                disk,
             )?;
         } else {
             label(
@@ -1074,7 +1213,73 @@ fn draw_network_card(
     Ok(())
 }
 
-fn draw_charts(out: &mut impl Write, machine: &session::Machine, w: u16, h: u16) -> io::Result<()> {
+fn draw_disk_usage(
+    out: &mut impl Write,
+    disk: &DiskSummary,
+    x: u16,
+    y: u16,
+    width: u16,
+) -> io::Result<()> {
+    panel(
+        out,
+        x,
+        y,
+        width,
+        4,
+        "\u{f0a0} Disco · Ocupado en host",
+        Color::DarkCyan,
+    )?;
+    draw_disk_usage_bar(out, disk, x + 2, y + 1, width - 4)
+}
+
+fn draw_disk_usage_bar(
+    out: &mut impl Write,
+    disk: &DiskSummary,
+    x: u16,
+    y: u16,
+    width: u16,
+) -> io::Result<()> {
+    let values = match (disk.occupied, disk.capacity) {
+        (Some(occupied), Some(capacity)) if capacity > 0 => {
+            let ratio = occupied as f64 / capacity as f64;
+            let filled = (f64::from(width) * ratio.min(1.0)).round() as u16;
+            label(
+                out,
+                x,
+                y,
+                filled,
+                &"█".repeat(usize::from(filled)),
+                Color::Cyan,
+            )?;
+            let remaining = width - filled;
+            label(
+                out,
+                x + filled,
+                y,
+                remaining,
+                &"░".repeat(usize::from(remaining)),
+                Color::DarkGrey,
+            )?;
+            let occupied = disk_size(Some(occupied));
+            let capacity = disk_size(Some(capacity));
+            if width >= 34 {
+                format!("{occupied} / {capacity} · {:.1}%", ratio * 100.0)
+            } else {
+                format!("{occupied}/{capacity}")
+            }
+        }
+        _ => "Uso no disponible".into(),
+    };
+    label(out, x, y + 1, width, &values, Color::Grey)
+}
+
+fn draw_charts(
+    out: &mut impl Write,
+    machine: &session::Machine,
+    disk: &DiskSummary,
+    w: u16,
+    h: u16,
+) -> io::Result<()> {
     panel(
         out,
         0,
@@ -1084,14 +1289,44 @@ fn draw_charts(out: &mut impl Write, machine: &session::Machine, w: u16, h: u16)
         "\u{f080} Recursos en vivo",
         Color::DarkBlue,
     )?;
-    draw_metrics(out, machine, 2, 3, w - 4, usize::from(h - 10), 5)?;
+    let rows = h - 10;
+    let disk_rows = if rows >= 20 {
+        5
+    } else if rows >= 10 {
+        4
+    } else {
+        0
+    };
+    let chart_rows = rows - disk_rows;
+    draw_metrics(out, machine, 2, 3, w - 4, usize::from(chart_rows), 5)?;
+    if disk_rows > 0 {
+        draw_disk_usage(out, disk, 2, 3 + rows - 4, w - 4)?;
+    }
     Ok(())
+}
+
+fn disk_size(bytes: Option<u64>) -> String {
+    let Some(bytes) = bytes else {
+        return "—".into();
+    };
+    for (unit, scale) in [
+        ("TiB", 1 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+    ] {
+        if bytes >= scale {
+            return format!("{:.2} {unit}", bytes as f64 / scale as f64);
+        }
+    }
+    format!("{bytes} B")
 }
 
 fn draw_hardware(
     out: &mut impl Write,
     guest: &guest::Guest,
     path: &Path,
+    disk: &DiskSummary,
     x: u16,
     y: u16,
     width: u16,
@@ -1127,7 +1362,6 @@ fn draw_hardware(
         value => value.to_string(),
     };
     let network = cfg["tipo_conexion"].as_str().unwrap_or("NAT");
-    let stride = if rows >= 10 { 2 } else { 1 };
     let fields = [
         (guest.icon, "Sistema", guest.name),
         (RAM_ICON, "RAM", ram.as_str()),
@@ -1135,11 +1369,8 @@ fn draw_hardware(
         ("\u{f0e8}", "Red", network),
     ];
     let value_offset = if width >= 34 { 15 } else { 11 };
-    for (index, (icon, field, value)) in fields.into_iter().enumerate() {
-        let row = index * stride;
-        if row >= rows {
-            break;
-        }
+    let disk_row = fields.len();
+    for (row, (icon, field, value)) in fields.into_iter().take(rows).enumerate() {
         label(
             out,
             x,
@@ -1158,11 +1389,19 @@ fn draw_hardware(
         )?;
     }
 
-    let disk_row = 4 * stride;
     if disk_row < rows {
         let y = y + disk_row as u16;
         label(out, x, y, width, "\u{f0a0} Disco", Color::Grey)?;
-        if disk_row + 1 == rows {
+        let remaining = rows - disk_row - 1;
+        let chart_rows = if remaining >= 5 && width >= 34 {
+            4
+        } else if remaining >= 2 {
+            2
+        } else {
+            0
+        };
+        let path_rows = remaining - chart_rows;
+        if path_rows == 0 {
             let file_name = path.file_name().unwrap_or_default().to_string_lossy();
             label(
                 out,
@@ -1173,14 +1412,26 @@ fn draw_hardware(
                 Color::White,
             )?;
         } else {
-            let remaining = rows - disk_row - 1;
-            for (i, line) in wrap_log(&path.to_string_lossy(), width - 2)
-                .iter()
-                .take(remaining)
+            for (row, line) in wrap_log(&path.to_string_lossy(), width - 2)
+                .into_iter()
+                .take(path_rows)
                 .enumerate()
             {
-                label(out, x + 2, y + 1 + i as u16, width - 2, line, Color::White)?;
+                label(
+                    out,
+                    x + 2,
+                    y + 1 + row as u16,
+                    width - 2,
+                    &line,
+                    Color::White,
+                )?;
             }
+        }
+        let chart_y = y + 1 + path_rows as u16;
+        match chart_rows {
+            4 => draw_disk_usage(out, disk, x, chart_y, width)?,
+            2 => draw_disk_usage_bar(out, disk, x, chart_y, width)?,
+            _ => (),
         }
     }
     Ok(())
@@ -1221,12 +1472,12 @@ fn details(
     port_scroll: &mut usize,
     snapshot_selection: Option<SnapshotSelection>,
     snapshots_supported: bool,
-    setup_guest_agent: bool,
-    snapshots: Option<&SnapshotList>,
+    disk: &DiskSummary,
     log_offset: Option<usize>,
     history: &[String],
     status: &str,
 ) -> Result<()> {
+    let snapshots = disk.snapshots.as_ref();
     let logs = log_offset.is_some();
     let (w, h) = terminal::size()?;
     let mut out = io::stdout().lock();
@@ -1314,7 +1565,7 @@ fn details(
         draw_snapshot_panel(
             &mut out,
             (0, BODY_TOP, w, body_height),
-            snapshots,
+            disk,
             Some(selection.index),
             "Apaga la VM para consultar el disco.",
         )?;
@@ -1340,11 +1591,11 @@ fn details(
                 "Sin puertos TCP en escucha"
             };
             lines.push((Color::Grey, message.into()));
-            if setup_guest_agent && machine.is_some() && listeners.is_none() {
+            if machine.is_some() {
                 if panel_rows[0] >= 5 {
                     lines.push((Color::Reset, String::new()));
                 }
-                lines.push((Color::DarkCyan, "── Instalación dentro de la VM".into()));
+                lines.push((Color::Cyan, AGENT_INSTALL_HELP.into()));
                 lines.extend(
                     guest
                         .agent_install_steps()
@@ -1490,15 +1741,9 @@ fn details(
             y += rows + 2 + gap;
         }
     } else if let Some(m) = machine {
-        draw_charts(&mut out, m, w, h)?;
+        draw_charts(&mut out, m, disk, w, h)?;
     } else {
-        draw_hardware_panels(
-            &mut out,
-            guest,
-            path,
-            (0, BODY_TOP, w, body_height),
-            snapshots,
-        )?;
+        draw_hardware_panels(&mut out, guest, path, (0, BODY_TOP, w, body_height), disk)?;
     }
     if let Some(selection) = snapshot_selection.filter(|_| !logs) {
         panel(&mut out, 0, h - 6, w, 4, "Acciones", Color::DarkCyan)?;
@@ -1637,12 +1882,12 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     let mut logs = false;
     let mut log_offset: usize = 0;
     let mut button = 0usize;
-    let mut archive = std::collections::BTreeMap::<PathBuf, Vec<String>>::new();
+    let mut archive = BTreeMap::<PathBuf, Vec<String>>::new();
     let mut selected = 0usize;
     let mut status = String::new();
     loop {
         let disks = vm::inventory(home, p)?;
-        let (guests, features): (Vec<_>, Vec<_>) = disks
+        let (guests, snapshot_support): (Vec<_>, Vec<_>) = disks
             .iter()
             .map(|path| {
                 let cfg = fs::File::open(path.with_extension("json"))
@@ -1651,10 +1896,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     .unwrap_or_default();
                 let supports_snapshots = vm::hardware_config(&cfg)
                     .is_ok_and(|hardware| hardware.supports_disk_snapshots());
-                (
-                    guest::configured(&cfg, path),
-                    (supports_snapshots, cfg["setup_guest_agent"] == true),
-                )
+                (guest::configured(&cfg, path), supports_snapshots)
             })
             .unzip();
         selected = detail
@@ -1662,7 +1904,9 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             .and_then(|path| disks.iter().position(|disk| disk == path))
             .unwrap_or_else(|| selected.min(disks.len().saturating_sub(1)));
         let screen = Screen::enter()?;
-        let mut snapshot_cache: Option<((PathBuf, bool), SnapshotList)> = None;
+        let mut disk_cache = BTreeMap::<PathBuf, (bool, DiskSummary)>::new();
+        let mut measurement: Option<SnapshotMeasurement> = None;
+        let empty_disk = DiskSummary::default();
         let action = loop {
             if job
                 .as_ref()
@@ -1707,28 +1951,28 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     sessions.insert(path.clone(), machine);
                 }
             }
-            let (snapshots_supported, setup_guest_agent) =
-                features.get(selected).copied().unwrap_or_default();
+            let snapshots_supported = snapshot_support.get(selected).copied().unwrap_or_default();
             if !snapshots_supported {
                 snapshot_selection = None;
             }
-            let current_path = detail.as_ref().or_else(|| disks.get(selected));
-            if let Some(path) = current_path.filter(|_| snapshots_supported) {
-                let running = sessions.contains_key(path);
-                if snapshot_cache
-                    .as_ref()
-                    .is_none_or(|((cached, was_running), _)| {
-                        cached != path || *was_running != running
-                    })
-                {
-                    snapshot_cache = Some((
-                        (path.clone(), running),
-                        vm::snapshots(path, running)
-                            .map_err(|error| format!("No se pudo leer el disco: {error}")),
-                    ));
+            let selected_disk = detail
+                .as_ref()
+                .or_else(|| disks.get(selected))
+                .map(|path| (path, sessions.contains_key(path)));
+            if let Some(pending) = &measurement {
+                let result = match pending.result.try_recv() {
+                    Ok(bytes) => Some(bytes),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                };
+                if let Some(bytes) = result {
+                    if let Some((_, disk)) = disk_cache.get_mut(&pending.path)
+                        && disk.next_snapshot() == Some(&pending.snapshot)
+                    {
+                        disk.snapshot_sizes.push(bytes);
+                    }
+                    measurement = None;
                 }
-            } else {
-                snapshot_cache = None;
             }
             let job_status = job.as_ref().map(|j| {
                 format!(
@@ -1738,7 +1982,37 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 )
             });
             let display_status = job_status.as_deref().unwrap_or(&status);
-            let snapshots = snapshot_cache.as_ref().map(|(_, snapshots)| snapshots);
+            let disk: &DiskSummary = if let Some((path, running)) = selected_disk {
+                let (was_running, disk) = disk_cache.entry(path.clone()).or_insert_with(|| {
+                    (
+                        running,
+                        DiskSummary::read(path, running, snapshots_supported),
+                    )
+                });
+                if *was_running != running {
+                    let mut fresh = DiskSummary::read(path, running, snapshots_supported);
+                    if disk.snapshots == fresh.snapshots {
+                        fresh.snapshot_sizes = std::mem::take(&mut disk.snapshot_sizes);
+                    }
+                    *disk = fresh;
+                    *was_running = running;
+                }
+                if running
+                    && (detail.is_none()
+                        || (!logs && ports.is_none() && snapshot_selection.is_none()))
+                {
+                    disk.refresh_live_usage(path);
+                }
+                if measurement.is_none()
+                    && let Some(snapshot) = disk.next_snapshot()
+                {
+                    measurement = Some(SnapshotMeasurement::start(path, snapshot));
+                }
+                disk
+            } else {
+                &empty_disk
+            };
+            let snapshots = disk.snapshots.as_ref();
             if let Some(path) = detail.as_ref() {
                 if let Some(i) = disks.iter().position(|p| p == path) {
                     button = button.min(buttons(sessions.get(path).map(|m| m.paused())).len() - 1);
@@ -1751,8 +2025,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         &mut port_scroll,
                         snapshot_selection,
                         snapshots_supported,
-                        setup_guest_agent,
-                        snapshots,
+                        disk,
                         logs.then_some(log_offset),
                         archive.get(path).map(Vec::as_slice).unwrap_or_default(),
                         display_status,
@@ -1772,11 +2045,16 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     selected,
                     display_status,
                     &sessions,
-                    snapshots,
+                    disk,
                     update_notice.as_deref(),
                 )?;
             }
-            if !event::poll(HOST_REFRESH)? {
+            let refresh = if disk.next_snapshot().is_some() {
+                Duration::from_millis(150)
+            } else {
+                HOST_REFRESH
+            };
+            if !event::poll(refresh)? {
                 continue;
             }
             let Event::Key(key) = event::read()? else {
@@ -1986,9 +2264,10 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
         };
         let result = (|| -> Result<()> {
             if action.starts_with("snapshot-") {
-                let target = snapshot_cache
-                    .as_ref()
-                    .and_then(|(_, result)| result.as_ref().ok())
+                let target = disk_cache
+                    .get(&disks[selected])
+                    .and_then(|(_, disk)| disk.snapshots.as_ref())
+                    .and_then(|result| result.as_ref().ok())
                     .and_then(|list| list.get(snapshot_selection.unwrap_or_default().index));
                 status = snapshot_prompt(&disks[selected], action, target)?.unwrap_or_default();
                 return Ok(());
@@ -3211,10 +3490,7 @@ pub(super) fn creation_form(
             .unwrap();
         let mut info = Vec::new();
         if !import && values[AGENT_FIELD] == "Sí" {
-            info.push((
-                Color::Cyan,
-                "Si hace falta instalar el agente dentro de la VM:",
-            ));
+            info.push((Color::Cyan, AGENT_INSTALL_HELP));
             info.extend(guest.agent_install_steps().map(|step| (Color::White, step)));
         }
         if snapshots_unavailable {

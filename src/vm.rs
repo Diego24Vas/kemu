@@ -19,7 +19,7 @@ pub(super) fn disk_info(path: &Path) -> Result<Value> {
     read_disk_info(path, false)
 }
 
-fn read_disk_info(path: &Path, shared: bool) -> Result<Value> {
+pub(super) fn read_disk_info(path: &Path, shared: bool) -> Result<Value> {
     let mut cmd = Command::new("qemu-img");
     cmd.args(["info", "--output=json"]);
     if shared {
@@ -192,8 +192,7 @@ pub(super) struct Snapshot {
     vm_state_size: u64,
 }
 
-pub(super) fn snapshots(path: &Path, running: bool) -> Result<Vec<Snapshot>> {
-    let info = read_disk_info(path, running)?;
+pub(super) fn snapshots_from_info(info: &Value) -> Result<Vec<Snapshot>> {
     if info["format"] != "qcow2" {
         return Err("Los snapshots requieren un disco QCOW2.".into());
     }
@@ -204,6 +203,31 @@ pub(super) fn snapshots(path: &Path, running: bool) -> Result<Vec<Snapshot>> {
         .unwrap_or_default();
     snapshots.sort_by_key(|snapshot| std::cmp::Reverse((snapshot.date_sec, snapshot.date_nsec)));
     Ok(snapshots)
+}
+
+pub(super) fn snapshot_export_size(path: &Path, id: &str) -> Option<u64> {
+    let selector = format!("snapshot.id={}", id.replace(',', ",,"));
+    let output = Command::new("qemu-img")
+        .args([
+            "measure",
+            "-U",
+            "--output=json",
+            "-f",
+            "qcow2",
+            "-O",
+            "qcow2",
+            "-l",
+        ])
+        .arg(selector)
+        .arg("--")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let info: Value = serde_json::from_slice(&output.stdout).ok()?;
+    info["required"].as_u64()
 }
 
 pub(super) enum SnapshotAction<'a> {
@@ -219,7 +243,7 @@ pub(super) fn change_snapshot(path: &Path, action: SnapshotAction<'_>) -> Result
     if !hardware.supports_disk_snapshots() {
         return Err("Los snapshots de disco requieren BIOS y TPM desactivado.".into());
     }
-    let current = snapshots(path, false)?;
+    let current = snapshots_from_info(&disk_info(path)?)?;
     let (flag, target, title) = match action {
         SnapshotAction::Create(name) => {
             if name.is_empty()

@@ -79,14 +79,25 @@ pub fn configured(cfg: &Value, path: &Path) -> &'static Guest {
 }
 
 impl Guest {
+    const AGENT_START: &str = "sudo systemctl start qemu-guest-agent";
+
     pub fn agent_install_steps(&self) -> [&'static str; 2] {
-        let install = match self.name {
-            "Windows" => {
-                return [
-                    "Monta el ISO oficial virtio-win en Windows e instala el controlador VirtIO Serial.",
-                    "Ejecuta guest-agent/qemu-ga-x86_64.msi como administrador.",
-                ];
-            }
+        if self.name == "Windows" {
+            return [
+                "Monta el ISO oficial virtio-win en Windows e instala el controlador VirtIO Serial.",
+                "Ejecuta guest-agent/qemu-ga-x86_64.msi como administrador.",
+            ];
+        }
+        [
+            self.agent_install_command().unwrap_or(
+                "Instala qemu-guest-agent con el gestor de paquetes de tu distribución.",
+            ),
+            Self::AGENT_START,
+        ]
+    }
+
+    pub fn agent_install_command(&self) -> Option<&'static str> {
+        Some(match self.name {
             "Arch Linux" | "Manjaro" => "sudo pacman -S qemu-guest-agent",
             "Ubuntu" | "Debian" | "Linux Mint" | "Pop!_OS" | "Kali Linux" => {
                 "sudo apt install qemu-guest-agent"
@@ -95,9 +106,13 @@ impl Guest {
                 "sudo dnf install qemu-guest-agent"
             }
             "openSUSE" => "sudo zypper install qemu-guest-agent",
-            _ => "Instala qemu-guest-agent con el gestor de paquetes de tu distribución.",
-        };
-        [install, "sudo systemctl start qemu-guest-agent"]
+            _ => return None,
+        })
+    }
+
+    pub fn agent_setup_command(&self) -> Option<String> {
+        self.agent_install_command()
+            .map(|install| format!("{install} && {}", Self::AGENT_START))
     }
 
     pub fn save(&self, cfg: &mut Value) {

@@ -31,6 +31,8 @@ pub type Sessions = BTreeMap<PathBuf, Machine>;
 struct Launch {
     windows_guest: bool,
     hardware: Hardware,
+    #[serde(default)]
+    clipboard: bool,
     program: OsString,
     args: Vec<OsString>,
     booted_with_iso: bool,
@@ -38,6 +40,27 @@ struct Launch {
     agent_install_iso: Option<PathBuf>,
     ram: String,
     vcpus: u32,
+}
+
+const GTK_CLIPBOARD: &str = "gtk,clipboard=on";
+
+pub(crate) fn check_clipboard(program: &str) -> io::Result<()> {
+    let displays = Command::new(program).args(["-display", "help"]).output()?;
+    let channels = Command::new(program)
+        .args(["-display", GTK_CLIPBOARD, "-chardev", "help"])
+        .output()?;
+    let supports = |output: &std::process::Output, name: &str| {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.trim() == name)
+    };
+    if !supports(&displays, "gtk") || !supports(&channels, "qemu-vdagent") {
+        return Err(io::Error::other(
+            "El portapapeles bidireccional requiere QEMU 11.1 o posterior con GTK y qemu-vdagent.",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +116,7 @@ impl Machine {
         cmd: &Command,
         windows_guest: bool,
         hardware: Hardware,
+        clipboard: bool,
         disk: &Path,
         lock: File,
         booted_with_iso: bool,
@@ -111,6 +135,7 @@ impl Machine {
             &Launch {
                 windows_guest,
                 hardware,
+                clipboard,
                 program: cmd.get_program().to_os_string(),
                 args: cmd.get_args().map(OsString::from).collect(),
                 booted_with_iso,
@@ -326,6 +351,19 @@ fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
     let network = std::sync::Arc::new(std::sync::Mutex::new(crate::network::Network::default()));
     #[cfg(unix)]
     let _agent = crate::network::agent::attach(&mut cmd, launch.windows_guest, network.clone())?;
+    if launch.clipboard {
+        // On Unix the guest-agent channel already adds the VirtIO Serial controller.
+        #[cfg(not(unix))]
+        cmd.args(["-device", "virtio-serial-pci"]);
+        cmd.args([
+            "-display",
+            GTK_CLIPBOARD,
+            "-chardev",
+            "qemu-vdagent,id=kemuclipboard,clipboard=on,mouse=off",
+            "-device",
+            "virtserialport,chardev=kemuclipboard,name=com.redhat.spice.0",
+        ]);
+    }
     let hw = launch.hardware;
     let persistent = directory.join("hardware");
     if hw.uefi || hw.tpm2 {
@@ -449,6 +487,7 @@ fn preserves_final_logs_and_launch_errors() {
     let mut launch = Launch {
         windows_guest: false,
         hardware: Hardware::default(),
+        clipboard: false,
         program: "qemu-system-x86_64".into(),
         args: [
             "-accel",

@@ -728,6 +728,8 @@ fn start(
         .ok_or("RAM inválida en la configuración. Corrígela con kemu edit.")?;
     let exe = "qemu-system-x86_64";
     let video = crate::video::Video::from_config(cfg)?;
+    let audio = crate::audio::Audio::from_config(cfg)?;
+    audio.check(exe)?;
     let clipboard = cfg["clipboard"] == true;
     video.check(exe, clipboard)?;
     if clipboard {
@@ -755,17 +757,7 @@ fn start(
     let q35 = hw.uefi || hw.tpm2;
     let mut cmd = Command::new(exe);
     video.configure(&mut cmd, clipboard);
-    if cfg["silent_audio"] == true {
-        // Keep an audio endpoint available to the guest without playing sound on the host.
-        cmd.args([
-            "-audiodev",
-            "none,id=kemu-silent-audio",
-            "-device",
-            "intel-hda",
-            "-device",
-            "hda-output,audiodev=kemu-silent-audio",
-        ]);
-    }
+    audio.configure(&mut cmd);
     if q35 {
         cmd.args([
             "-machine",

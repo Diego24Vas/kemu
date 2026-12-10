@@ -1,4 +1,4 @@
-use crate::{metrics::Chart, runtime, vm};
+use crate::{metrics::Chart, runtime, video::Video, vm};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -42,12 +42,10 @@ struct Launch {
     vcpus: u32,
 }
 
-const GTK_CLIPBOARD: &str = "gtk,clipboard=on";
-
 pub(crate) fn check_clipboard(program: &str) -> io::Result<()> {
     let displays = Command::new(program).args(["-display", "help"]).output()?;
     let channels = Command::new(program)
-        .args(["-display", GTK_CLIPBOARD, "-chardev", "help"])
+        .args(["-display", Video::GTK_CLIPBOARD, "-chardev", "help"])
         .output()?;
     let supports = |output: &std::process::Output, name: &str| {
         output.status.success()
@@ -356,8 +354,6 @@ fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
         #[cfg(not(unix))]
         cmd.args(["-device", "virtio-serial-pci"]);
         cmd.args([
-            "-display",
-            GTK_CLIPBOARD,
             "-chardev",
             "qemu-vdagent,id=kemuclipboard,clipboard=on,mouse=off",
             "-device",

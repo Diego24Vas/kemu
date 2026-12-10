@@ -3454,8 +3454,17 @@ fn setting_icon(name: &str) -> &'static str {
         "TPM 2.0" => "",
         "Agente invitado" => "",
         "Portapapeles" => "",
+        "Video" => "",
         _ => "",
     }
+}
+
+fn selected_video(label: &str) -> Result<serde_json::Value> {
+    let video = crate::video::Video::OPTIONS
+        .into_iter()
+        .find(|video| video.label() == label)
+        .ok_or("Opción de video inválida")?;
+    Ok(serde_json::to_value(video)?)
 }
 
 pub(super) fn creation_form(
@@ -3475,7 +3484,9 @@ pub(super) fn creation_form(
     }
     let _restore = Restore;
     const AGENT_FIELD: usize = 10;
+    use crate::video::Video;
     const CLIPBOARD_FIELD: usize = 11;
+    const VIDEO_FIELD: usize = 12;
     let names = [
         "Nombre",
         "Sistema invitado",
@@ -3489,9 +3500,23 @@ pub(super) fn creation_form(
         "TPM 2.0",
         "Agente invitado",
         "Portapapeles",
+        "Video",
     ];
+    let video_choices = Video::OPTIONS.map(Video::label);
     let mut values = [
-        "", "Linux", "2", "2", "NAT", "br0", "20", "BIOS", "No", "No", "Sí", "No",
+        "",
+        "Linux",
+        "2",
+        "2",
+        "NAT",
+        "br0",
+        "20",
+        "BIOS",
+        "No",
+        "No",
+        "Sí",
+        "No",
+        Video::Auto.label(),
     ]
     .map(String::from);
     let mut ram_unit = 'G';
@@ -3535,7 +3560,7 @@ pub(super) fn creation_form(
                     && (i != 6 || !import)
                     && (!import
                         || i < 7
-                        || i == CLIPBOARD_FIELD
+                        || matches!(i, CLIPBOARD_FIELD | VIDEO_FIELD)
                         || (i < AGENT_FIELD && values[1] == "Windows" && locked(i).is_none()))
             })
             .collect();
@@ -3743,6 +3768,7 @@ pub(super) fn creation_form(
             Some(7) => &["BIOS", "UEFI (OVMF)"],
             Some(8 | 9 | AGENT_FIELD | CLIPBOARD_FIELD) => &["Sí", "No"],
             Some(4) => &["NAT", "Ninguna", "Bridge"],
+            Some(VIDEO_FIELD) => &video_choices,
             _ => &[],
         };
         match key.code {
@@ -3780,6 +3806,7 @@ pub(super) fn creation_form(
                 let mut config =
                     serde_json::json!({"ram":ram,"cpu":values[3],"tipo_conexion":values[4]});
                 config["clipboard"] = (values[CLIPBOARD_FIELD] == "Sí").into();
+                config["video"] = selected_video(&values[VIDEO_FIELD])?;
                 guest::OPTIONS
                     .iter()
                     .find(|g| g.name == values[1])
@@ -3863,7 +3890,10 @@ pub(super) fn clear_creation_form() -> io::Result<()> {
 
 pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<serde_json::Value>> {
     let _screen = Screen::enter()?;
+    use crate::video::Video;
     const CLIPBOARD_FIELD: usize = 10;
+    const VIDEO_FIELD: usize = 11;
+    const SILENT_AUDIO_FIELD: usize = 12;
     let names = [
         "RAM",
         "vCPU",
@@ -3876,7 +3906,10 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
         "Nombre",
         "Disco (GiB)",
         "Portapapeles",
+        "Video",
+        "Audio silenciado",
     ];
+    let video_choices = Video::OPTIONS.map(Video::label);
     let guests: Vec<_> = guest::OPTIONS.iter().map(|item| item.name).collect();
     let hw = &cfg["hardware"];
     if !hw.is_null() && !hw.is_object() {
@@ -3916,6 +3949,13 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
             "No"
         }
         .into(),
+        Video::from_config(cfg)?.label().into(),
+        if cfg["silent_audio"] == true {
+            "Sí"
+        } else {
+            "No"
+        }
+        .into(),
     ];
     let mut draft = original.clone();
     let mut cursor = 1usize;
@@ -3923,7 +3963,21 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
     let mut review = false;
     let mut message = "";
     loop {
-        let order = [8, 4, 0, 1, 2, 3, 9, 5, 6, 7, CLIPBOARD_FIELD];
+        let order = [
+            8,
+            4,
+            0,
+            1,
+            2,
+            3,
+            9,
+            5,
+            6,
+            7,
+            CLIPBOARD_FIELD,
+            VIDEO_FIELD,
+            SILENT_AUDIO_FIELD,
+        ];
         let locked = |i| match i {
             8 | 9 => Some("solo lectura"),
             3 if !draft[2].contains("Bridge") => Some("requiere Bridge"),
@@ -4014,7 +4068,10 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
                     let lock = locked(i);
                     let suffix = if let Some(reason) = lock {
                         format!("  · {reason}")
-                    } else if matches!(i, 2 | 4 | 5 | 6 | 7 | CLIPBOARD_FIELD) {
+                    } else if matches!(
+                        i,
+                        2 | 4 | 5 | 6 | 7 | CLIPBOARD_FIELD | VIDEO_FIELD | SILENT_AUDIO_FIELD
+                    ) {
                         "  ‹ ›".into()
                     } else {
                         String::new()
@@ -4069,8 +4126,16 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
                 message
             } else if review && changes.iter().any(|i| (4..=7).contains(i)) {
                 "Cambiar el sistema o el firmware puede afectar el arranque."
+            } else if review
+                && (changes.contains(&VIDEO_FIELD) || changes.contains(&SILENT_AUDIO_FIELD))
+            {
+                "El video y el audio silenciado se aplican al próximo arranque."
             } else if review && changes.contains(&CLIPBOARD_FIELD) {
                 "El portapapeles se aplica al próximo arranque."
+            } else if field == Some(SILENT_AUDIO_FIELD) {
+                "Presenta una tarjeta de audio al invitado con la salida silenciada."
+            } else if field == Some(VIDEO_FIELD) {
+                "OpenGL requiere un invitado Linux con Mesa/VirGL."
             } else if field == Some(CLIPBOARD_FIELD) {
                 CLIPBOARD_HELP
             } else if field == Some(0) {
@@ -4140,6 +4205,8 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
                     6 => updated["hardware"]["secure_boot"] = (draft[6] == "Sí").into(),
                     7 => updated["hardware"]["tpm2"] = (draft[7] == "Sí").into(),
                     CLIPBOARD_FIELD => updated["clipboard"] = (draft[i] == "Sí").into(),
+                    VIDEO_FIELD => updated["video"] = selected_video(&draft[i])?,
+                    SILENT_AUDIO_FIELD => updated["silent_audio"] = (draft[i] == "Sí").into(),
                     _ => unreachable!(),
                 }
             }
@@ -4149,7 +4216,8 @@ pub(super) fn edit_form(path: &Path, cfg: &serde_json::Value) -> Result<Option<s
             Some(2) => &["NAT", "Bridge", "Ninguna"],
             Some(4) => &guests,
             Some(5) => &["BIOS", "UEFI"],
-            Some(6 | 7 | CLIPBOARD_FIELD) => &["No", "Sí"],
+            Some(6 | 7 | CLIPBOARD_FIELD | SILENT_AUDIO_FIELD) => &["No", "Sí"],
+            Some(VIDEO_FIELD) => &video_choices,
             _ => &[],
         };
         message = "";

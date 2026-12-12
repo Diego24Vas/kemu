@@ -21,7 +21,11 @@ impl Video {
         Self::Virtio,
         Self::VirtioGl,
     ];
-    pub(crate) const GTK_CLIPBOARD: &str = "gtk,clipboard=on";
+    const GTK_FIT: &str = "gtk,zoom-to-fit=on";
+    const GTK_GL_FIT: &str = "gtk,gl=on,zoom-to-fit=on";
+    pub(crate) const GTK_CLIPBOARD: &str = "gtk,zoom-to-fit=on,clipboard=on";
+    const GTK_GL_CLIPBOARD: &str = "gtk,gl=on,zoom-to-fit=on,clipboard=on";
+    const SDL_GL: &str = "sdl,gl=on";
 
     pub(crate) fn from_config(cfg: &Value) -> Result<Self, String> {
         if cfg["video"].is_null() {
@@ -41,24 +45,51 @@ impl Video {
         }
     }
 
-    pub(crate) fn check(self, program: &str, clipboard: bool) -> std::io::Result<()> {
-        if let Self::VirtioGl = self {
-            let display = self.display(clipboard).unwrap();
-            let output = Command::new(program)
+    pub(crate) fn select_display(
+        self,
+        program: &str,
+        clipboard: bool,
+    ) -> std::io::Result<Option<&'static str>> {
+        let probe = |display: &str| {
+            Command::new(program)
                 .args(["-display", display, "-chardev", "help"])
-                .output()?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr);
-                return Err(std::io::Error::other(format!(
-                    "VirtIO OpenGL requiere QEMU con {display}. {}",
-                    detail.trim()
-                )));
-            }
+                .output()
+        };
+        let gl = matches!(self, Self::VirtioGl);
+        let gtk = match (gl, clipboard) {
+            (true, true) => Self::GTK_GL_CLIPBOARD,
+            (true, false) => Self::GTK_GL_FIT,
+            (false, true) => Self::GTK_CLIPBOARD,
+            (false, false) => Self::GTK_FIT,
+        };
+        // For plain GTK with clipboard, check_clipboard already probes this display.
+        if clipboard && !gl {
+            return Ok(Some(gtk));
         }
-        Ok(())
+        let result = probe(gtk)?;
+        if result.status.success() {
+            return Ok(Some(gtk));
+        }
+        if clipboard {
+            return Err(std::io::Error::other(format!(
+                "VirtIO OpenGL con portapapeles requiere GTK con OpenGL. {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            )));
+        }
+        if !gl {
+            return Ok(None);
+        }
+        let result = probe(Self::SDL_GL)?;
+        if !result.status.success() {
+            return Err(std::io::Error::other(format!(
+                "VirtIO OpenGL requiere GTK o SDL con OpenGL. {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            )));
+        }
+        Ok(Some(Self::SDL_GL))
     }
 
-    pub(crate) fn configure(self, cmd: &mut Command, clipboard: bool) {
+    pub(crate) fn configure(self, cmd: &mut Command, display: Option<&str>) {
         let device = match self {
             Self::Auto => None,
             Self::Vga => Some("VGA"),
@@ -69,17 +100,8 @@ impl Video {
         if let Some(device) = device {
             cmd.args(["-vga", "none", "-device", device]);
         }
-        if let Some(display) = self.display(clipboard) {
+        if let Some(display) = display {
             cmd.args(["-display", display]);
-        }
-    }
-
-    fn display(self, clipboard: bool) -> Option<&'static str> {
-        match (self, clipboard) {
-            (Self::VirtioGl, true) => Some("gtk,gl=on,clipboard=on"),
-            (Self::VirtioGl, false) => Some("sdl,gl=on"),
-            (_, true) => Some(Self::GTK_CLIPBOARD),
-            (_, false) => None,
         }
     }
 }
@@ -94,25 +116,38 @@ mod tests {
         let mut cmd = Command::new("qemu-system-x86_64");
         Video::from_config(&json!({}))
             .unwrap()
-            .configure(&mut cmd, false);
+            .configure(&mut cmd, None);
         assert_eq!(cmd.get_args().len(), 0);
         Video::from_config(&json!({"video": "qxl"}))
             .unwrap()
-            .configure(&mut cmd, false);
+            .configure(&mut cmd, None);
         assert!(cmd.get_args().eq(["-vga", "none", "-device", "qxl-vga"]));
     }
 
     #[test]
     fn combines_opengl_and_clipboard_in_one_display() {
         let mut cmd = Command::new("qemu-system-x86_64");
-        Video::VirtioGl.configure(&mut cmd, true);
+        Video::VirtioGl.configure(&mut cmd, Some(Video::GTK_GL_CLIPBOARD));
         assert!(cmd.get_args().eq([
             "-vga",
             "none",
             "-device",
             "virtio-vga-gl",
             "-display",
-            "gtk,gl=on,clipboard=on",
+            "gtk,gl=on,zoom-to-fit=on,clipboard=on",
+        ]));
+    }
+    #[test]
+    fn fits_the_window_without_changing_the_saved_adapter() {
+        let mut cmd = Command::new("qemu-system-x86_64");
+        Video::Virtio.configure(&mut cmd, Some(Video::GTK_FIT));
+        assert!(cmd.get_args().eq([
+            "-vga",
+            "none",
+            "-device",
+            "virtio-vga",
+            "-display",
+            "gtk,zoom-to-fit=on",
         ]));
     }
 }

@@ -71,6 +71,13 @@ Si hay una versión nueva, Kemu muestra un aviso en el encabezado del inventario
 ## 📖 Referencia rápida
 
 <details>
+<summary><strong>Ajuste de pantalla al tamaño de la ventana</strong></summary>
+
+Al iniciar una VM con QEMU GTK, la imagen se ajusta automáticamente al arrastrar los bordes, maximizar o restaurar la ventana. Si quieres que el escritorio invitado también cambie su resolución, prueba **Editar → Video → VirtIO (2D)**. El escritorio y el controlador gráfico del invitado deben admitir el cambio dinámico. El perfil de video se aplica al próximo arranque.
+
+</details>
+
+<details>
 <summary><strong>Audio experimental</strong></summary>
 
 Las VMs Linux pueden configurar **Audio** al crearse, importarse o editarse. El ajuste se aplica al próximo arranque. **Silenciado** presenta una tarjeta virtual sin salida en el anfitrión. Los perfiles de reproducción requieren que QEMU incluya su backend de audio. En anfitriones Linux, **Intel HD Audio** e **Intel HD directo** usan PulseAudio, y **PipeWire** usa su backend nativo. En VMs Windows el campo **Audio** está deshabilitado.

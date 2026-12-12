@@ -731,10 +731,10 @@ fn start(
     let audio = crate::audio::Audio::for_guest(cfg, guest::configured(cfg, path).name)?;
     audio.check(exe)?;
     let clipboard = cfg["clipboard"] == true;
-    video.check(exe, clipboard)?;
     if clipboard {
         session::check_clipboard(exe)?;
     }
+    let display = video.select_display(exe, clipboard)?;
     let accel = if cfg!(windows) { "whpx" } else { "kvm" };
     let available = accelerator_available(exe, accel)?;
     let selected = if available {
@@ -756,7 +756,7 @@ fn start(
     }
     let q35 = hw.uefi || hw.tpm2;
     let mut cmd = Command::new(exe);
-    video.configure(&mut cmd, clipboard);
+    video.configure(&mut cmd, display);
     audio.configure(&mut cmd);
     if q35 {
         cmd.args([

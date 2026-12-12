@@ -1,3 +1,4 @@
+mod audio;
 mod backup;
 mod guest;
 mod hardware;

@@ -71,6 +71,13 @@ Si hay una versión nueva, Kemu muestra un aviso en el encabezado del inventario
 ## 📖 Referencia rápida
 
 <details>
+<summary><strong>Audio experimental</strong></summary>
+
+Las VMs Linux pueden configurar **Audio** al crearse, importarse o editarse. El ajuste se aplica al próximo arranque. **Silenciado** presenta una tarjeta virtual sin salida en el anfitrión. Los perfiles de reproducción requieren que QEMU incluya su backend de audio. En anfitriones Linux, **Intel HD Audio** e **Intel HD directo** usan PulseAudio, y **PipeWire** usa su backend nativo. En VMs Windows el campo **Audio** está deshabilitado.
+
+</details>
+
+<details>
 <summary><strong>Unidades USB en caliente</strong></summary>
 
 Con la VM encendida, abre sus detalles, pulsa <kbd>4</kbd> y selecciona la unidad. Usa <kbd>Tab</kbd> para elegir **Conectar**, **Desconectar** o **Actualizar**. Expulsa primero la unidad desde el sistema invitado. Cuando Kemu termine de retirarla, puedes volver a usarla en el anfitrión.

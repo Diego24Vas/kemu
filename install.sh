@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Ejecuta como usuario normal. Solo el gestor de paquetes usa sudo.
+# Ejecuta como usuario normal. sudo se usa para paquetes y reglas del sistema.
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-    echo 'Uso: ./install.sh [--plan]'
+    echo 'Uso: ./install.sh [--plan | --usb-only]'
     echo 'Usa --plan para ver qué se instalaría sin hacer cambios.'
+    echo 'Usa --usb-only para configurar el acceso USB sin recompilar Kemu.'
     exit 0
 fi
-if (( $# > 1 )) || [[ ${1:-} != "" && $1 != --plan ]]; then
-    echo 'Uso: ./install.sh [--plan]' >&2
+if (( $# > 1 )) || [[ ${1:-} != "" && $1 != --plan && $1 != --usb-only ]]; then
+    echo 'Uso: ./install.sh [--plan | --usb-only]' >&2
     exit 2
 fi
 
@@ -20,7 +21,8 @@ fi
 . /etc/os-release
 
 # QEMU con interfaz gráfica, utilidades de disco, UEFI, TPM y preparación de ISO.
-packages=(ca-certificates curl coreutils fontconfig swtpm xorriso)
+usb_packages=(udisks2 util-linux)
+packages=(ca-certificates curl coreutils fontconfig swtpm xorriso "${usb_packages[@]}")
 case "${ID:-}" in
     ubuntu|debian|linuxmint|pop)
         packages+=(build-essential qemu-system-x86 qemu-system-gui qemu-utils ovmf)
@@ -29,6 +31,8 @@ case "${ID:-}" in
         }
         ;;
     fedora)
+        usb_packages+=(qemu-device-usb-host)
+        packages+=(qemu-device-usb-host)
         packages+=(gcc qemu-system-x86 qemu-ui-gtk qemu-img edk2-ovmf)
         package_installed() { rpm -q "$1" >/dev/null 2>&1; }
         ;;
@@ -42,6 +46,10 @@ case "${ID:-}" in
         ;;
 esac
 
+if [[ ${1:-} == --usb-only ]]; then
+    packages=("${usb_packages[@]}")
+fi
+
 missing=()
 for package in "${packages[@]}"; do
     if ! package_installed "$package"; then
@@ -49,32 +57,35 @@ for package in "${packages[@]}"; do
     fi
 done
 
-cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
-install_root=${CARGO_INSTALL_ROOT:-"$cargo_home"}
-export PATH="$cargo_home/bin:$PATH"
-# Kemu usa los bloqueos de archivos disponibles desde Rust 1.89.
-rust_version=$(rustc --version 2>/dev/null || true)
-needs_rust=true
-if [[ $rust_version =~ ^rustc\ ([0-9]+)\.([0-9]+) ]] &&
-    (( BASH_REMATCH[1] > 1 || BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 89 )) &&
-    command -v cargo >/dev/null; then
-    needs_rust=false
-fi
+if [[ ${1:-} != --usb-only ]]; then
+    cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
+    install_root=${CARGO_INSTALL_ROOT:-"$cargo_home"}
+    export PATH="$cargo_home/bin:$PATH"
+    # Kemu usa los bloqueos de archivos disponibles desde Rust 1.89.
+    rust_version=$(rustc --version 2>/dev/null || true)
+    needs_rust=true
+    if [[ $rust_version =~ ^rustc\ ([0-9]+)\.([0-9]+) ]] &&
+        (( BASH_REMATCH[1] > 1 || BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 89 )) &&
+        command -v cargo >/dev/null; then
+        needs_rust=false
+    fi
 
-echo "Kemu en ${PRETTY_NAME:-$ID}"
-if (( ${#missing[@]} )); then
-    echo "Paquetes que instalará el gestor del sistema: ${missing[*]}"
-else
-    echo 'Las dependencias del sistema ya están instaladas.'
+    echo "Kemu en ${PRETTY_NAME:-$ID}"
+    if (( ${#missing[@]} )); then
+        echo "Paquetes que instalará el gestor del sistema: ${missing[*]}"
+    else
+        echo 'Las dependencias del sistema ya están instaladas.'
+    fi
+    if "$needs_rust"; then
+        echo 'Se instalará Rust estable con rustup (https://sh.rustup.rs).'
+    else
+        echo "Se usará el compilador instalado: $rust_version"
+    fi
+    echo 'Se instalará JetBrainsMono Nerd Font Mono si hace falta.'
+    echo "Cargo compilará Kemu y lo instalará en $install_root/bin/kemu."
+    echo 'Se configurará udev para el acceso USB de la sesión local activa.'
+    [[ ${1:-} != --plan ]] || exit 0
 fi
-if "$needs_rust"; then
-    echo 'Se instalará Rust estable con rustup (https://sh.rustup.rs).'
-else
-    echo "Se usará el compilador instalado: $rust_version"
-fi
-echo 'Se instalará JetBrainsMono Nerd Font Mono si hace falta.'
-echo "Cargo compilará Kemu y lo instalará en $install_root/bin/kemu."
-[[ ${1:-} != --plan ]] || exit 0
 
 if (( EUID == 0 )); then
     echo 'Ejecuta ./install.sh con tu usuario normal.' >&2
@@ -93,6 +104,30 @@ fi
 
 tmp_dir=$(mktemp -d)
 trap 'rm -rf -- "$tmp_dir"' EXIT
+# Rule precedes 73-seat-late.rules so logind sets the device ACL for the active
+# local session. Match storage-only devices, including BOT/UAS combinations.
+usb_rule=71-kemu-usb-storage.rules
+cat > "$tmp_dir/$usb_rule" <<'EOF'
+SUBSYSTEM!="usb", GOTO="kemu_usb_end"
+ENV{DEVTYPE}!="usb_device", GOTO="kemu_usb_end"
+ACTION=="remove", GOTO="kemu_usb_end"
+ENV{ID_USB_INTERFACES}=="", IMPORT{builtin}="usb_id"
+ENV{ID_USB_INTERFACES}==":08????:|:08????:08????:", TAG+="uaccess"
+LABEL="kemu_usb_end"
+EOF
+echo 'Configurando permisos USB para la sesión local activa.'
+sudo install -Dm644 -- "$tmp_dir/$usb_rule" "/etc/udev/rules.d/$usb_rule"
+sudo udevadm control --reload-rules
+if ! sudo udevadm trigger --action=change --subsystem-match=usb \
+    --property-match='ID_USB_INTERFACES=:08????:' \
+    --property-match='ID_USB_INTERFACES=:08????:08????:'; then
+    echo 'Para aplicar los permisos a una unidad ya conectada, vuelve a enchufarla.' >&2
+fi
+if [[ ${1:-} == --usb-only ]]; then
+    echo 'Acceso USB configurado.'
+    exit 0
+fi
+
 cargo_cmd=(cargo)
 if "$needs_rust"; then
     if command -v rustup >/dev/null; then

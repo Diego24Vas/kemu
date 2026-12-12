@@ -9,6 +9,7 @@ mod runtime;
 mod session;
 mod tui;
 mod update;
+mod usb;
 mod video;
 mod vm;
 

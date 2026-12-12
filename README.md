@@ -33,7 +33,7 @@ Abre una terminal en la raíz del repositorio y elige tu sistema.
 kemu
 ```
 
-Para revisar los cambios antes de instalar, ejecuta `./install.sh --plan`. El script usa el gestor de paquetes de tu distribución para instalar QEMU con interfaz gráfica, utilidades de disco, OVMF, `swtpm` y `xorriso`. Prepara Rust si hace falta, verifica la descarga de la fuente con SHA-256 y compila Kemu para tu usuario. Solo la instalación de paquetes del sistema requiere `sudo`. [Ver instalador de Linux](install.sh)
+Para revisar los cambios antes de instalar, ejecuta `./install.sh --plan`. El script usa el gestor de paquetes de tu distribución para instalar QEMU con interfaz gráfica, utilidades de disco, OVMF, `swtpm` y `xorriso`. Prepara Rust si hace falta, verifica la descarga de la fuente con SHA-256 y compila Kemu para tu usuario. Usa `sudo` para instalar dependencias y configurar los permisos USB en Linux. [Ver instalador de Linux](install.sh)
 
 </details>
 
@@ -69,6 +69,20 @@ Si hay una versión nueva, Kemu muestra un aviso en el encabezado del inventario
 <a id="referencia"></a>
 
 ## 📖 Referencia rápida
+
+<details>
+<summary><strong>Unidades USB en caliente</strong></summary>
+
+Con la VM encendida, abre sus detalles, pulsa <kbd>4</kbd> y selecciona la unidad. Usa <kbd>Tab</kbd> para elegir **Conectar**, **Desconectar** o **Actualizar**. Expulsa primero la unidad desde el sistema invitado. Cuando Kemu termine de retirarla, puedes volver a usarla en el anfitrión.
+
+- **Linux.** QEMU necesita acceso de lectura y escritura al dispositivo USB del anfitrión. Si la unidad está montada en `/run/media` o `/media`, **Conectar** la desmonta con `udisksctl`. Para otros puntos de montaje, desmonta la unidad desde el anfitrión antes de conectarla.
+- **Windows.** Inicia Kemu con permisos de administrador y pon el disco USB **Sin conexión** en Administración de discos. Después de retirarlo de la VM, puedes volver a ponerlo **En línea**. Este método requiere que Windows permita poner el disco sin conexión, una opción que puede faltar en unidades extraíbles.
+
+El instalador de Linux configura automáticamente los permisos para unidades USB de almacenamiento en la sesión local activa. Si ya tienes Kemu instalado y aparece **Sin permiso**, ejecuta `./install.sh --usb-only` desde el repositorio. Ese modo prepara USB sin recompilar Kemu. Si una unidad que ya estaba conectada todavía aparece sin permiso, expúlsala del anfitrión, vuelve a insertarla y pulsa **Actualizar**.
+
+Las VMs iniciadas con una versión anterior necesitan un nuevo arranque para tener el controlador USB.
+
+</details>
 
 <details>
 <summary><strong>Red y reenvíos NAT</strong></summary>

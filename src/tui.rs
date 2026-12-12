@@ -584,7 +584,7 @@ fn draw(
     let (w, h) = terminal::size()?;
     let mut out = io::stdout().lock();
     queue!(out, Clear(ClearType::All))?;
-    if h < 10 || w < 42 {
+    if h < 10 || w < 43 {
         draw_header(&mut out, w, "Amplía la terminal · q salir")?;
     } else {
         let split = (u32::from(w) * 2 / 5) as u16;
@@ -1508,6 +1508,183 @@ fn copy_agent_command(text: &str) -> io::Result<&'static str> {
     Ok("Comando enviado al portapapeles de la terminal.")
 }
 
+#[derive(Default)]
+struct UsbTab {
+    index: usize,
+    button: usize,
+    drives: Vec<usb::Drive>,
+    error: Option<String>,
+    scan: Option<mpsc::Receiver<io::Result<Vec<usb::Drive>>>>,
+    checked: Option<Instant>,
+}
+
+impl UsbTab {
+    fn refresh(&mut self) {
+        if let Some(scan) = &self.scan {
+            match scan.try_recv() {
+                Ok(Ok(drives)) => {
+                    self.drives = drives;
+                    self.error = None;
+                }
+                Ok(Err(error)) => {
+                    self.drives.clear();
+                    self.error = Some(error.to_string());
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.drives.clear();
+                    self.error = Some("No se pudo consultar el inventario USB".into());
+                }
+            }
+            self.scan = None;
+        }
+        if self
+            .checked
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+        {
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = sender.send(usb::scan());
+            });
+            self.checked = Some(Instant::now());
+            self.scan = Some(receiver);
+        }
+    }
+
+    fn rows<'a>(
+        &'a self,
+        machine: Option<&'a session::Machine>,
+    ) -> Vec<(&'a usb::Drive, Option<&'a usb::Attached>)> {
+        let attached = machine.and_then(session::Machine::usb).unwrap_or_default();
+        attached
+            .iter()
+            .map(|entry| (&entry.drive, Some(entry)))
+            .chain(
+                self.drives
+                    .iter()
+                    .filter(|drive| !attached.iter().any(|entry| entry.drive.key == drive.key))
+                    .map(|drive| (drive, None)),
+            )
+            .collect()
+    }
+
+    fn selected<'a>(
+        &'a self,
+        rows: &[(&'a usb::Drive, Option<&'a usb::Attached>)],
+    ) -> Option<(&'a usb::Drive, Option<&'a usb::Attached>)> {
+        rows.get(self.index.min(rows.len().saturating_sub(1)))
+            .copied()
+    }
+}
+
+fn draw_usb(
+    out: &mut impl Write,
+    w: u16,
+    h: u16,
+    tab: &UsbTab,
+    machine: Option<&session::Machine>,
+) -> Result<()> {
+    let height = h - 8;
+    panel(out, 0, BODY_TOP, w, height, "Unidades USB", Color::DarkBlue)?;
+    let rows = tab.rows(machine);
+    let selected = tab.index.min(rows.len().saturating_sub(1));
+    let capacity = usize::from(height - 2);
+    let start = (selected + 1).saturating_sub(capacity);
+    for (i, (drive, attached)) in rows.iter().enumerate().skip(start).take(capacity) {
+        let state = match attached {
+            Some(entry) if entry.removing => "Retirando…",
+            Some(_) => "Conectado",
+            None if drive.blocked.is_some() => "Ocupado",
+            None if drive.mounted_on_host() => "Montado",
+            None => "Disponible",
+        };
+        let mark = if i == selected { "›" } else { " " };
+        label(
+            out,
+            2,
+            BODY_TOP + 1 + (i - start) as u16,
+            w - 4,
+            &format!(
+                "{mark} {} · {} · {state}",
+                drive.name,
+                disk_size(Some(drive.size))
+            ),
+            if i == selected {
+                Color::Cyan
+            } else {
+                Color::White
+            },
+        )?;
+    }
+    if rows.is_empty() {
+        let empty = if tab.scan.is_some() {
+            "Buscando unidades USB…"
+        } else {
+            "Sin unidades USB detectadas"
+        };
+        label(
+            out,
+            2,
+            BODY_TOP + 1,
+            w - 4,
+            tab.error.as_deref().unwrap_or(empty),
+            Color::Grey,
+        )?;
+    }
+    panel(out, 0, h - 6, w, 4, "Acciones", Color::DarkCyan)?;
+    let active = machine.and_then(session::Machine::usb).is_some();
+    let current = tab.selected(&rows);
+    let controls = [
+        (
+            "Conectar",
+            active && current.is_some_and(|(d, a)| a.is_none() && d.blocked.is_none()),
+        ),
+        (
+            "Desconectar",
+            active && current.is_some_and(|(_, a)| a.is_some_and(|a| !a.removing)),
+        ),
+        ("Actualizar", true),
+    ];
+    let columns = if w >= 48 { 3 } else { 2 };
+    let width = (w - 4) / columns;
+    for (i, (name, enabled)) in controls.into_iter().enumerate() {
+        let color = if !enabled {
+            Color::DarkGrey
+        } else if tab.button == i {
+            Color::Yellow
+        } else {
+            Color::Cyan
+        };
+        label(
+            out,
+            2 + width * (i as u16 % columns),
+            h - 5 + i as u16 / columns,
+            width,
+            &format!("[{name}]"),
+            color,
+        )?;
+    }
+    let hint = match (machine, current) {
+        (None, _) => "Inicia la VM para conectar una unidad USB.",
+        (Some(machine), _) if machine.usb().is_none() => {
+            "Vuelve a iniciar la VM para habilitar USB."
+        }
+        (_, Some((_, Some(entry)))) if entry.removing => "Esperando a que QEMU libere la unidad.",
+        (_, Some((_, Some(_)))) => "Expulsa la unidad en el invitado antes de desconectarla.",
+        (_, Some((drive, None))) => drive.blocked.as_deref().unwrap_or_else(|| {
+            if drive.mounted_on_host() {
+                "Conectar desmontará la unidad del anfitrión."
+            } else {
+                ""
+            }
+        }),
+        _ => "",
+    };
+    let hint_x = if columns == 2 { 2 + width } else { 2 };
+    label(out, hint_x, h - 4, w - hint_x - 2, hint, Color::Grey)?;
+    Ok(())
+}
+
 fn details(
     guest: &guest::Guest,
     path: &Path,
@@ -1516,6 +1693,7 @@ fn details(
     ports: Option<usize>,
     port_scroll: &mut usize,
     snapshot_selection: Option<SnapshotSelection>,
+    usb: Option<&UsbTab>,
     snapshots_supported: bool,
     disk: &DiskSummary,
     log_offset: Option<usize>,
@@ -1537,12 +1715,27 @@ fn details(
     let title = format!("  KEMU  ◆  {} {name} · {}", guest.icon, guest.name);
     let tabs = if logs {
         "Logs"
+    } else if usb.is_some() {
+        "1 Recursos  2 Puertos  3 Snapshots  [4 USB]"
     } else if snapshot_selection.is_some() {
-        "1 Recursos  2 Puertos  [3 Snapshots]"
+        "1 Recursos  2 Puertos  [3 Snapshots]  4 USB"
     } else if ports.is_some() {
-        "1 Recursos  [2 Puertos]  3 Snapshots"
+        "1 Recursos  [2 Puertos]  3 Snapshots  4 USB"
     } else {
-        "[1 Recursos]  2 Puertos  3 Snapshots"
+        "[1 Recursos]  2 Puertos  3 Snapshots  4 USB"
+    };
+    let tabs = if !logs && w < 43 {
+        if usb.is_some() {
+            "1 Rec  2 Puertos  3 Snap  [4 USB]"
+        } else if snapshot_selection.is_some() {
+            "1 Rec  2 Puertos  [3 Snap]  4 USB"
+        } else if ports.is_some() {
+            "1 Rec  [2 Puertos]  3 Snap  4 USB"
+        } else {
+            "[1 Rec]  2 Puertos  3 Snap  4 USB"
+        }
+    } else {
+        tabs
     };
     let tab_width = tabs.len() as u16;
     let tab_x = (w - tab_width) / 2;
@@ -1551,11 +1744,11 @@ fn details(
     label(&mut out, 0, 0, 1, icon, state_color)?;
     label(&mut out, tab_x, tab_y, tab_width, tabs, Color::Cyan)?;
     if !logs && !snapshots_supported {
-        let disabled_tab = "3 Snapshots";
+        let disabled_tab = if w < 43 { "3 Snap" } else { "3 Snapshots" };
         let width = disabled_tab.len() as u16;
         label(
             &mut out,
-            tab_x + tab_width - width,
+            tab_x + tabs.find(disabled_tab).unwrap_or_default() as u16,
             tab_y,
             width,
             disabled_tab,
@@ -1606,6 +1799,8 @@ fn details(
         for (i, line) in wrapped[start..end].iter().enumerate() {
             label(&mut out, 2, 3 + i as u16, w - 4, line, Color::White)?;
         }
+    } else if let Some(usb) = usb {
+        draw_usb(&mut out, w, h, usb, machine)?;
     } else if let Some(selection) = snapshot_selection {
         draw_snapshot_panel(
             &mut out,
@@ -1816,7 +2011,7 @@ fn details(
                 },
             )?;
         }
-    } else if !logs {
+    } else if !logs && usb.is_none() {
         panel(&mut out, 0, h - 6, w, 4, "Acciones", Color::DarkCyan)?;
         for (i, (title, _)) in buttons(machine.map(|m| m.paused())).iter().enumerate() {
             let col = (w - 4) / 4;
@@ -1836,7 +2031,7 @@ fn details(
     }
     let notice = if snapshot_selection.is_some() && !logs && machine.is_some() {
         "Apaga la VM para gestionar los snapshots."
-    } else if status.is_empty() {
+    } else if status.is_empty() && usb.is_none() {
         installation_status(machine, guest.name == "Windows")
     } else {
         status
@@ -1849,6 +2044,8 @@ fn details(
         w,
         if logs {
             "↑ ↓ desplazar   Esc volver"
+        } else if usb.is_some() {
+            "↑↓ unidad   ← → Tab acción   Enter activar   Esc volver"
         } else if snapshot_selection.is_some() {
             "↑↓ snapshot   ← → Tab seleccionar acción   Enter activar   Esc volver"
         } else if ports.is_some() {
@@ -1927,6 +2124,8 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
     let mut ports = None::<usize>;
     let mut port_scroll = 0;
     let mut snapshot_selection = None;
+    let mut usb_tab = None::<UsbTab>;
+    let mut usb_request = None;
     let mut logs = false;
     let mut log_offset: usize = 0;
     let mut button = 0usize;
@@ -2064,6 +2263,9 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             if let Some(path) = detail.as_ref() {
                 if let Some(i) = disks.iter().position(|p| p == path) {
                     button = button.min(buttons(sessions.get(path).map(|m| m.paused())).len() - 1);
+                    if let Some(tab) = &mut usb_tab {
+                        tab.refresh();
+                    }
                     details(
                         guests[i],
                         path,
@@ -2072,6 +2274,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                         ports,
                         &mut port_scroll,
                         snapshot_selection,
+                        usb_tab.as_ref(),
                         snapshots_supported,
                         disk,
                         logs.then_some(log_offset),
@@ -2156,23 +2359,71 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     }
                     _ if logs => continue,
                     KeyCode::Char('1') => {
+                        usb_tab = None;
                         snapshot_selection = None;
                         ports = None;
                         continue;
                     }
                     KeyCode::Char('2') => {
+                        usb_tab = None;
                         snapshot_selection = None;
                         ports = Some(0);
                         port_scroll = 0;
                         continue;
                     }
                     KeyCode::Char('3') => {
+                        usb_tab = None;
                         if snapshots_supported {
                             ports = None;
                             snapshot_selection = Some(SnapshotSelection {
                                 index: 0,
                                 button: if machine.is_none() { 0 } else { 3 },
                             });
+                        }
+                        continue;
+                    }
+                    KeyCode::Char('4') => {
+                        snapshot_selection = None;
+                        ports = None;
+                        usb_tab.get_or_insert_with(UsbTab::default);
+                        status.clear();
+                        continue;
+                    }
+                    _ if usb_tab.is_some() => {
+                        let tab = usb_tab.as_mut().unwrap();
+                        let rows = tab.rows(machine);
+                        let index = tab.index.min(rows.len().saturating_sub(1));
+                        match key.code {
+                            KeyCode::Up => tab.index = index.saturating_sub(1),
+                            KeyCode::Down => {
+                                tab.index = (index + 1).min(rows.len().saturating_sub(1))
+                            }
+                            KeyCode::Tab | KeyCode::Right => tab.button = (tab.button + 1) % 3,
+                            KeyCode::BackTab | KeyCode::Left => tab.button = (tab.button + 2) % 3,
+                            KeyCode::F(5) => tab.checked = None,
+                            KeyCode::Enter if tab.button == 2 => tab.checked = None,
+                            KeyCode::Enter if machine.and_then(session::Machine::usb).is_some() => {
+                                if let Some((drive, attached)) = tab.selected(&rows) {
+                                    usb_request = match (tab.button, attached) {
+                                        (0, None) if drive.blocked.is_none() => Some((
+                                            drive.name.clone(),
+                                            session::UsbControl::Attach {
+                                                key: drive.key.clone(),
+                                                allow_unmount: drive.mounted_on_host(),
+                                            },
+                                        )),
+                                        (1, Some(entry)) if !entry.removing => Some((
+                                            drive.name.clone(),
+                                            session::UsbControl::Detach(entry.id.clone()),
+                                        )),
+                                        _ => None,
+                                    };
+                                    if usb_request.is_some() {
+                                        break "usb";
+                                    }
+                                }
+                            }
+                            _ => (),
                         }
                         continue;
                     }
@@ -2310,6 +2561,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                 KeyCode::Char('u') => break "locations",
                 KeyCode::Enter if !disks.is_empty() => {
                     detail = disks.get(selected).cloned();
+                    usb_tab = None;
                     snapshot_selection = None;
                     ports = None;
                     button = 0;
@@ -2323,6 +2575,30 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             }
         };
         let result = (|| -> Result<()> {
+            if action == "usb" {
+                let (name, request) = usb_request.take().ok_or("Selecciona una unidad USB")?;
+                let connecting = matches!(&request, session::UsbControl::Attach { .. });
+                if connecting
+                    || confirm_action(
+                        &format!("¿Ya expulsaste {name} dentro de la VM?"),
+                        "Desconectar",
+                    )?
+                {
+                    sessions
+                        .get(&disks[selected])
+                        .ok_or("La VM ya se cerró.")?
+                        .control_usb(request)?;
+                    status = if connecting {
+                        "Unidad USB conectada".into()
+                    } else {
+                        "Retirada solicitada a QEMU".into()
+                    };
+                }
+                if let Some(tab) = &mut usb_tab {
+                    tab.checked = None;
+                }
+                return Ok(());
+            }
             if action.starts_with("snapshot-") {
                 let target = disk_cache
                     .get(&disks[selected])
@@ -2523,6 +2799,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
                     }
                     if Select::new("Consulta", options).prompt_skippable()? == Some("Abrir VM") {
                         detail = last_disk.clone();
+                        usb_tab = None;
                         logs = false;
                         ports = None;
                         snapshot_selection = None;
@@ -2583,7 +2860,7 @@ pub(super) fn run(home: &Path, config: &Path, p: &mut Preferences) -> Result<()>
             Ok(())
                 if matches!(
                     action,
-                    "job-finished" | "export" | "restore" | "nat" | "clone"
+                    "job-finished" | "export" | "restore" | "nat" | "clone" | "usb"
                 ) || action.starts_with("snapshot-") =>
             {
                 status

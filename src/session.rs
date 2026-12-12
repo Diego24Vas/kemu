@@ -68,6 +68,8 @@ struct Snapshot {
     booted_with_iso: bool,
     #[serde(default)]
     network: crate::network::Network,
+    #[serde(default)]
+    usb: Option<Vec<crate::usb::Attached>>,
     charts: Vec<Chart>,
     logs: Vec<String>,
 }
@@ -76,6 +78,14 @@ struct Snapshot {
 struct Control {
     id: OsString,
     action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usb: Option<UsbControl>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum UsbControl {
+    Attach { key: String, allow_unmount: bool },
+    Detach(String),
 }
 
 pub struct Machine {
@@ -253,7 +263,24 @@ impl Machine {
         }
     }
 
+    pub fn usb(&self) -> Option<&[crate::usb::Attached]> {
+        self.snapshot.usb.as_deref()
+    }
+
+    pub fn control_usb(&self, control: UsbControl) -> io::Result<()> {
+        if self.usb().is_none() {
+            return Err(io::Error::other(
+                "Vuelve a iniciar la VM para habilitar USB",
+            ));
+        }
+        self.send_control("usb", Some(control))
+    }
+
     pub fn control(&mut self, action: &str) -> io::Result<()> {
+        self.send_control(action, None)
+    }
+
+    fn send_control(&self, action: &str, usb: Option<UsbControl>) -> io::Result<()> {
         let request = tempfile::Builder::new()
             .prefix("control-")
             .tempdir_in(&self.directory)?;
@@ -262,6 +289,7 @@ impl Machine {
             &Control {
                 id: self.snapshot.id.clone(),
                 action: action.to_owned(),
+                usb,
             },
         )?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -399,6 +427,7 @@ fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
                 paused: qemu.paused,
                 booted_with_iso: qemu.booted_with_iso,
                 network,
+                usb: Some(qemu.usb_devices()),
                 charts: qemu
                     .metrics
                     .charts(qemu.assigned_vcpus, vm::ram_mib(&qemu.assigned_ram)),
@@ -413,7 +442,7 @@ fn run_session(directory: &Path, start: &Path, lock: File) -> io::Result<()> {
         let _ = write_json(&start.join("ready.json"), &Ok::<_, String>(()));
         let mut last_sample = Instant::now();
         while !qemu.finished() {
-            let changed = handle_controls(&directory, &id, &mut qemu);
+            let changed = handle_controls(&directory, &id, &mut qemu) | qemu.poll_usb();
             if changed || last_sample.elapsed() >= Duration::from_secs(1) {
                 if last_sample.elapsed() >= Duration::from_secs(1) {
                     qemu.sample();
@@ -449,7 +478,14 @@ fn handle_controls(directory: &Path, id: &OsString, qemu: &mut runtime::Qemu) ->
         }
         let result = if &control.id == id {
             changed = true;
-            qemu.control(&control.action).map_err(|e| e.to_string())
+            match control.usb {
+                Some(UsbControl::Attach { key, allow_unmount }) if control.action == "usb" => {
+                    qemu.attach_usb(&key, allow_unmount)
+                }
+                Some(UsbControl::Detach(id)) if control.action == "usb" => qemu.detach_usb(&id),
+                _ => qemu.control(&control.action),
+            }
+            .map_err(|e| e.to_string())
         } else {
             Err("La sesión de la VM ha cambiado".into())
         };

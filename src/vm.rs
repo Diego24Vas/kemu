@@ -791,6 +791,11 @@ fn start(
         "usb-tablet",
         "-usb",
     ]);
+    #[cfg(any(target_os = "linux", windows))]
+    cmd.args([
+        "-device",
+        &format!("qemu-xhci,id={}", crate::usb::CONTROLLER),
+    ]);
     if selected == "kvm" {
         cmd.args(["-cpu", "host"]);
     }
